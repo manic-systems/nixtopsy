@@ -17,7 +17,10 @@ use nixtopsy::{
       build_env,
       to_dot,
    },
-   tui,
+   tui::{
+      self,
+      Generation,
+   },
 };
 use pound::Parse;
 
@@ -103,10 +106,8 @@ fn is_valid_root(path: &PathBuf) -> bool {
    fs::metadata(path).is_ok_and(|m| m.is_dir())
 }
 
-/// `(store path, label)` per `<name>-<N>-link` beside `profile`, oldest first.
-fn profile_generations(
-   profile: &Path,
-) -> Result<Vec<(String, String)>, Box<dyn Error + Send + Sync>> {
+/// List `<name>-<N>-link` generations beside `profile`, oldest first.
+fn profile_generations(profile: &Path) -> Result<Vec<Generation>, Box<dyn Error + Send + Sync>> {
    let Some(base) = profile.file_name().and_then(|n| n.to_str()) else {
       return Err(format!("{} is not a profile path", profile.display()).into());
    };
@@ -137,21 +138,18 @@ fn profile_generations(
       let Some(target) = resolved.to_str() else {
          return Err(format!("{} is not UTF-8", resolved.display()).into());
       };
-      let mut label = format!("#{number}");
-      if current.file_name().and_then(|n| n.to_str()) == Some(file) {
-         label.push_str(" (current)");
-      }
-      generations.push((number, target.to_string(), label));
+      generations.push(Generation {
+         path: target.to_string(),
+         number,
+         current: current.file_name().and_then(|n| n.to_str()) == Some(file),
+      });
    }
 
    if generations.is_empty() {
       return Err(format!("no generations of {} in {}", base, dir.display()).into());
    }
-   generations.sort_unstable_by_key(|&(number, ..)| number);
-   Ok(generations
-      .into_iter()
-      .map(|(_, path, label)| (path, label))
-      .collect())
+   generations.sort_unstable_by_key(|generation| generation.number);
+   Ok(generations)
 }
 
 fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -163,7 +161,7 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
    };
    opts
       .installables
-      .extend(generations.iter().map(|(path, _)| path.clone()));
+      .extend(generations.iter().map(|generation| generation.path.clone()));
 
    let installables = if opts.installables.is_empty() {
       let roots = default_roots();

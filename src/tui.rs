@@ -100,6 +100,20 @@ impl SortOrder {
    }
 }
 
+/// A profile generation loaded via `--profile`.
+pub struct Generation {
+   pub path:    String,
+   pub number:  u64,
+   pub current: bool,
+}
+
+/// Maximum space `nix-collect-garbage -d` can free.
+#[derive(Clone, Copy)]
+struct Cleanup {
+   current: u64,
+   freed:   u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum View {
    References,
@@ -219,6 +233,7 @@ pub struct App {
    modal:           Option<Modal>,
    view:            View,
    labels:          HashMap<NodeId, String>,
+   cleanup:         Option<Cleanup>,
    retained_roots:  Vec<NodeId>,
    total_size:      u64,
    sort_order:      SortOrder,
@@ -230,20 +245,54 @@ pub struct App {
 }
 
 impl App {
-   pub fn new(
-      env: StoreEnv<PathStats>,
-      units: SizeUnits,
-      root_labels: &[(String, String)],
-   ) -> Self {
-      let labels = env
+   pub fn new(env: StoreEnv<PathStats>, units: SizeUnits, generations: &[Generation]) -> Self {
+      let roots = env
          .roots
          .iter()
-         .filter_map(|&id| {
+         .map(|&id| {
             let path = env.get(id).name.to_path(&env.store);
-            let (_, label) = root_labels.iter().find(|(p, _)| *p == path)?;
-            Some((id, label.clone()))
+            (
+               id,
+               generations
+                  .iter()
+                  .find(|generation| generation.path == path),
+            )
+         })
+         .collect::<Vec<_>>();
+      let labels = roots
+         .iter()
+         .filter_map(|&(id, found)| {
+            let generation = found?;
+            let current = if generation.current { " (current)" } else { "" };
+            Some((id, format!("#{}{current}", generation.number)))
          })
          .collect();
+
+      let cleanup = generations.iter().find(|g| g.current).map(|current| {
+         let mut old_roots = Vec::new();
+         let mut kept_roots = Vec::new();
+         for &(id, found) in &roots {
+            if found.is_some_and(|g| !g.current) {
+               old_roots.push(id);
+            } else {
+               kept_roots.push(id);
+            }
+         }
+
+         let old = env.reachable(&old_roots);
+         let kept = env.reachable(&kept_roots);
+         let freed = env
+            .all()
+            .zip(old.iter().zip(&kept))
+            .filter(|&(_, (&is_old, &is_kept))| is_old && !is_kept)
+            .map(|(sp, _)| sp.size)
+            .sum();
+         Cleanup {
+            current: current.number,
+            freed,
+         }
+      });
+
       let mut idx = InvertedIndex::<NodeId>::new();
       for (id, sp) in env.enumerate() {
          idx.insert(sp.name.name.clone(), id);
@@ -269,6 +318,7 @@ impl App {
          modal: None,
          view: View::References,
          labels,
+         cleanup,
          retained_roots,
          total_size,
          sort_order: default_sort,
@@ -556,7 +606,7 @@ q/Esc           : Quit / close modal"
 pub fn run(
    env: StoreEnv<PathStats>,
    units: SizeUnits,
-   root_labels: &[(String, String)],
+   generations: &[Generation],
 ) -> io::Result<()> {
    enable_raw_mode()?;
    let mut stdout = io::stdout();
@@ -564,7 +614,7 @@ pub fn run(
    let backend = CrosstermBackend::new(stdout);
    let mut terminal = Terminal::new(backend)?;
 
-   let result = run_app(&mut terminal, App::new(env, units, root_labels));
+   let result = run_app(&mut terminal, App::new(env, units, generations));
 
    disable_raw_mode()?;
    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
@@ -898,9 +948,19 @@ fn draw(f: &mut Frame, app: &mut App) {
 }
 
 fn draw_panes(f: &mut Frame, area: Rect, app: &mut App) {
-   let block = Block::default()
+   let mut block = Block::default()
       .borders(Borders::ALL)
       .title(app.view.title());
+   if let Some(cleanup) = app.cleanup {
+      block = block.title_top(
+         Line::from(format!(
+            " Deleting all but #{} frees at most {} ",
+            cleanup.current,
+            pretty_size(cleanup.freed, app.units)
+         ))
+         .right_aligned(),
+      );
+   }
    let inner = block.inner(area);
    f.render_widget(block, area);
 

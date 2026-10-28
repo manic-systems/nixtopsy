@@ -436,6 +436,19 @@ impl<P> StoreEnv<P> {
       self.paths.iter()
    }
 
+   /// Reachability bitmap from `starts`, indexed by [`NodeId`].
+   pub fn reachable(&self, starts: &[NodeId]) -> Vec<bool> {
+      let mut seen = vec![false; self.paths.len()];
+      let mut stack = starts.to_vec();
+      while let Some(id) = stack.pop() {
+         if !seen[id] {
+            seen[id] = true;
+            stack.extend(self.get(id).refs.iter().copied());
+         }
+      }
+      seen
+   }
+
    pub fn get_roots(&self) -> Vec<&StorePath<P>> {
       self.roots.iter().map(|&id| self.get(id)).collect()
    }

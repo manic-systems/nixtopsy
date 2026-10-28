@@ -51,7 +51,8 @@ nixtopsy /nix/store/...-hello-2.12.3
 nixtopsy 'nixpkgs#hello'
 nixtopsy '.#nixosConfigurations.<host>.config.system.build.toplevel'
 
-# Every generation of a profile, to see what deleting old ones frees
+# Every generation of a profile. The title shows the most that deleting all but
+# the current one can free, and the retained view shows what each frees alone.
 nixtopsy --profile /nix/var/nix/profiles/system
 
 # Print the dependency graph as Graphviz DOT
