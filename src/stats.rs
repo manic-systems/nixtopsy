@@ -56,6 +56,13 @@ fn closure_sizes(env: &StoreEnv<()>, order: &[NodeId]) -> Vec<u64> {
       .iter()
       .map(|&id| env.get(id).size)
       .collect::<Vec<u64>>();
+   let mut pending = vec![0_usize; env.paths.len()];
+   for &id in order {
+      for &r in &env.get(id).refs {
+         pending[r] += 1;
+      }
+   }
+
    let mut sets = vec![Vec::<u64>::new(); env.paths.len()];
    let mut closure = vec![0; env.paths.len()];
    for (own, &id) in order.iter().enumerate() {
@@ -64,6 +71,11 @@ fn closure_sizes(env: &StoreEnv<()>, order: &[NodeId]) -> Vec<u64> {
       for &r in &env.get(id).refs {
          for (word, child) in set.iter_mut().zip(&sets[r]) {
             *word |= child;
+         }
+         // Drop once the last parent has merged it.
+         pending[r] -= 1;
+         if pending[r] == 0 {
+            sets[r] = Vec::new();
          }
       }
 
@@ -79,7 +91,9 @@ fn closure_sizes(env: &StoreEnv<()>, order: &[NodeId]) -> Vec<u64> {
          }
       }
       closure[id] = total;
-      sets[id] = set;
+      if pending[id] > 0 {
+         sets[id] = set;
+      }
    }
    closure
 }
