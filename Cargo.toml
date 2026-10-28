@@ -17,6 +17,8 @@ path = "src/main.rs"
 [dependencies]
 caress     = "0.3.0"
 crossterm  = "0.29.0"
+flub       = "0.1.0"
+misstep    = { version = "0.4.1", features = [ "color", "pretty" ] }
 pound      = "0.6.1"
 ratatui    = { version = "0.30.0", default-features = false, features = [ "crossterm" ] }
 serde      = { version = "1.0.228", features = [ "derive" ] }

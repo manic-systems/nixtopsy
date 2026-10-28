@@ -1,14 +1,17 @@
 use std::{
    env,
-   error::Error,
    fs,
    path::{
       Path,
       PathBuf,
    },
-   process::ExitCode,
 };
 
+use misstep::{
+   Result,
+   ResultExt as _,
+   bail,
+};
 use nixtopsy::{
    hrfsize::SizeUnits,
    stats::calculate_path_stats,
@@ -107,21 +110,23 @@ fn is_valid_root(path: &PathBuf) -> bool {
 }
 
 /// List `<name>-<N>-link` generations beside `profile`, oldest first.
-fn profile_generations(profile: &Path) -> Result<Vec<Generation>, Box<dyn Error + Send + Sync>> {
+fn profile_generations(profile: &Path) -> Result<Vec<Generation>> {
    let Some(base) = profile.file_name().and_then(|n| n.to_str()) else {
-      return Err(format!("{} is not a profile path", profile.display()).into());
+      bail!("{} is not a profile path", profile.display());
    };
    let dir = profile
       .parent()
       .filter(|p| !p.as_os_str().is_empty())
       .unwrap_or_else(|| Path::new("."));
    let current =
-      fs::read_link(profile).map_err(|e| format!("reading profile {}: {e}", profile.display()))?;
+      fs::read_link(profile).with_context(|| format!("reading profile {}", profile.display()))?;
 
    let mut generations = Vec::new();
-   let entries = fs::read_dir(dir).map_err(|e| format!("listing {}: {e}", dir.display()))?;
+   let entries = fs::read_dir(dir).with_context(|| format!("listing {}", dir.display()))?;
    for entry in entries {
-      let link = entry?.path();
+      let link = entry
+         .with_context(|| format!("listing {}", dir.display()))?
+         .path();
       let Some(file) = link.file_name().and_then(|n| n.to_str()) else {
          continue;
       };
@@ -134,9 +139,9 @@ fn profile_generations(profile: &Path) -> Result<Vec<Generation>, Box<dyn Error 
       };
 
       let resolved =
-         fs::canonicalize(&link).map_err(|e| format!("resolving {}: {e}", link.display()))?;
+         fs::canonicalize(&link).with_context(|| format!("resolving {}", link.display()))?;
       let Some(target) = resolved.to_str() else {
-         return Err(format!("{} is not UTF-8", resolved.display()).into());
+         bail!("{} is not UTF-8", resolved.display());
       };
       generations.push(Generation {
          path: target.to_string(),
@@ -146,13 +151,15 @@ fn profile_generations(profile: &Path) -> Result<Vec<Generation>, Box<dyn Error 
    }
 
    if generations.is_empty() {
-      return Err(format!("no generations of {} in {}", base, dir.display()).into());
+      bail!("no generations of {base} in {}", dir.display());
    }
    generations.sort_unstable_by_key(|generation| generation.number);
    Ok(generations)
 }
 
-fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
+fn main() -> Result<()> {
+   caress::handle(Opts::SPEC);
+
    let mut opts = Opts::parse();
 
    let generations = match &opts.profile {
@@ -166,7 +173,7 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
    let installables = if opts.installables.is_empty() {
       let roots = default_roots();
       if roots.is_empty() {
-         return Err("No store path given.".into());
+         bail!("no store path given, and no default profile exists");
       }
       roots
    } else {
@@ -180,7 +187,7 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
       file:       opts.file.as_deref(),
    };
 
-   let closure = build_env(&seo, &installables)?;
+   let closure = build_env(&seo, &installables).context("loading the closure")?;
    let env = calculate_path_stats(closure);
 
    if opts.dot {
@@ -193,18 +200,6 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
    } else {
       SizeUnits::Binary
    };
-   tui::run(env, units, &generations)?;
+   tui::run(env, units, &generations).context("running the terminal interface")?;
    Ok(())
-}
-
-fn main() -> ExitCode {
-   caress::handle(Opts::SPEC);
-
-   match run() {
-      Ok(()) => ExitCode::SUCCESS,
-      Err(e) => {
-         eprintln!("Error: {e}");
-         ExitCode::FAILURE
-      },
-   }
 }

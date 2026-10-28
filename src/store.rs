@@ -4,19 +4,23 @@ use std::{
       BTreeSet,
       HashMap,
    },
-   error::Error,
-   fmt,
+   io,
    ops::{
       Index,
       IndexMut,
    },
    process::{
       Command,
+      ExitStatus,
       Stdio,
    },
 };
 
-use serde::Deserialize;
+use flub::Error;
+use serde::{
+   Deserialize,
+   de::DeserializeOwned,
+};
 
 /// A representation of a compact index into [`StoreEnv::paths`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -157,42 +161,64 @@ pub struct StoreEnv<P> {
    pub roots: Vec<NodeId>,
 }
 
-#[derive(Debug)]
-pub struct StoreError(pub String);
+#[derive(Debug, Error)]
+pub enum StoreError {
+   #[error("running {command}")]
+   Spawn {
+      command: &'static str,
+      #[source]
+      cause:   io::Error,
+   },
+   #[error("{command} failed ({status}): {stderr}")]
+   Failed {
+      command: &'static str,
+      status:  ExitStatus,
+      stderr:  String,
+   },
+   #[error("parsing {command} output")]
+   Parse {
+      command: &'static str,
+      #[source]
+      cause:   serde_json::Error,
+   },
+   #[error("{0} is not built, pass --derivation to inspect its derivation")]
+   NotBuilt(String),
+   #[error("{0} is not a store path")]
+   NotStorePath(String),
+   #[error("{0} is missing from the closure")]
+   MissingFromClosure(String),
+}
 
-impl fmt::Display for StoreError {
-   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      f.write_str(&self.0)
+/// Runs a Nix command and parses its stdout as JSON.
+fn run_json<T>(command: &'static str, cmd: &mut Command) -> Result<T, StoreError>
+where
+   T: DeserializeOwned,
+{
+   let out = cmd
+      .stderr(Stdio::piped())
+      .output()
+      .map_err(|cause| StoreError::Spawn { command, cause })?;
+   if !out.status.success() {
+      return Err(StoreError::Failed {
+         command,
+         status: out.status,
+         stderr: String::from_utf8_lossy(&out.stderr)
+            .trim()
+            .trim_start_matches("error: ")
+            .to_string(),
+      });
    }
+   serde_json::from_slice(&out.stdout).map_err(|cause| StoreError::Parse { command, cause })
 }
 
-impl Error for StoreError {}
-
-pub type DynErr = Box<dyn Error + Send + Sync>;
-
-fn err(msg: impl Into<String>) -> DynErr {
-   Box::new(StoreError(msg.into()))
-}
-
-pub fn get_store_dir(store_url: Option<&str>) -> Result<NixStore, DynErr> {
+pub fn get_store_dir(store_url: Option<&str>) -> Result<NixStore, StoreError> {
    let mut cmd = Command::new("nix-instantiate");
    cmd.args(["--eval", "--expr", "(builtins.storeDir)", "--json"]);
    if let Some(url) = store_url {
       cmd.args(["--option", "store", url]);
    }
-   let out = cmd
-      .output()
-      .map_err(|e| err(format!("running nix-instantiate failed: {e}")))?;
-   if !out.status.success() {
-      return Err(err(format!(
-         "nix-instantiate exited with status {:?}: {}",
-         out.status.code(),
-         String::from_utf8_lossy(&out.stderr)
-      )));
-   }
-   let parsed = serde_json::from_slice::<String>(&out.stdout)
-      .map_err(|e| err(format!("parsing nix-instantiate output: {e}")))?;
-   Ok(NixStore::from_path(&parsed))
+   let dir = run_json::<String>("nix-instantiate", &mut cmd)?;
+   Ok(NixStore::from_path(&dir))
 }
 
 pub struct PathInfoOpts<'a> {
@@ -232,7 +258,7 @@ pub fn get_path_info(
    store: &NixStore,
    opts: &PathInfoOpts,
    installables: &[String],
-) -> Result<Vec<RawPath>, DynErr> {
+) -> Result<Vec<RawPath>, StoreError> {
    let mut cmd = Command::new("nix");
    cmd.args(["path-info", "--json", "--json-format", "3"]);
    if opts.impure {
@@ -255,21 +281,7 @@ pub fn get_path_info(
       cmd.arg(inst);
    }
 
-   let out = cmd
-      .stderr(Stdio::piped())
-      .output()
-      .map_err(|e| err(format!("running `nix path-info` failed: {e}")))?;
-   if !out.status.success() {
-      return Err(err(format!(
-         "`nix path-info` exited with status {:?}: {}",
-         out.status.code(),
-         String::from_utf8_lossy(&out.stderr)
-      )));
-   }
-
-   let entries = serde_json::from_slice::<PathInfoOutput>(&out.stdout)
-      .map_err(|e| err(format!("parsing nix path-info output: {e}")))?
-      .info;
+   let entries = run_json::<PathInfoOutput>("nix path-info", &mut cmd)?.info;
 
    let from_bare = |bare: &str| -> Option<StoreName> {
       // Bare names have no prefix
@@ -281,17 +293,17 @@ pub fn get_path_info(
    let mut result = Vec::with_capacity(entries.len());
    for (bare_path, value) in entries {
       let Some(raw) = value else {
-         return Err(err(format!(
-            "Invalid path: {bare_path}. Make sure that it is built, or pass '--derivation' if you \
-             want to work on the derivation."
-         )));
+         return Err(StoreError::NotBuilt(bare_path));
       };
 
-      let name = from_bare(&bare_path)
-         .ok_or_else(|| err(format!("failed parsing Nix store path: {bare_path}")))?;
+      let Some(name) = from_bare(&bare_path) else {
+         return Err(StoreError::NotStorePath(bare_path));
+      };
       let mut refs = Vec::<StoreName>::with_capacity(raw.references.len());
       for r in raw.references {
-         let n = from_bare(&r).ok_or_else(|| err(format!("failed parsing Nix store path: {r}")))?;
+         let Some(n) = from_bare(&r) else {
+            return Err(StoreError::NotStorePath(r));
+         };
          if n != name {
             refs.push(n);
          }
@@ -305,9 +317,6 @@ pub fn get_path_info(
       });
    }
 
-   if result.is_empty() {
-      return Err(err("invariant violation: get_path_info returned []"));
-   }
    Ok(result)
 }
 
@@ -318,7 +327,10 @@ pub struct StoreEnvOptions<'a> {
    pub file:       Option<&'a str>,
 }
 
-pub fn build_env(opts: &StoreEnvOptions, installables: &[String]) -> Result<StoreEnv<()>, DynErr> {
+pub fn build_env(
+   opts: &StoreEnvOptions,
+   installables: &[String],
+) -> Result<StoreEnv<()>, StoreError> {
    let store = if opts.store_url.is_some() {
       // User explicitly chose a store, so ask nix-instantiate for its `storeDir`.
       get_store_dir(opts.store_url)?
@@ -375,7 +387,7 @@ pub fn build_env(opts: &StoreEnvOptions, installables: &[String]) -> Result<Stor
             by_name
                .get(n)
                .copied()
-               .ok_or_else(|| err(format!("unknown reference {}", n.name)))
+               .ok_or_else(|| StoreError::MissingFromClosure(n.name.clone()))
          })
          .collect::<Result<Vec<NodeId>, _>>()?;
       paths.push(StorePath {
@@ -393,7 +405,7 @@ pub fn build_env(opts: &StoreEnvOptions, installables: &[String]) -> Result<Stor
          by_name
             .get(&r.name)
             .copied()
-            .ok_or_else(|| err(format!("root {} missing from closure", r.name.name)))
+            .ok_or_else(|| StoreError::MissingFromClosure(r.name.name.clone()))
       })
       .collect::<Result<Vec<NodeId>, _>>()?;
 
