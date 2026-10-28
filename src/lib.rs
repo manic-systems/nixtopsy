@@ -3,6 +3,7 @@ pub mod dot;
 pub mod hrfsize;
 pub mod index;
 pub mod json;
+pub mod roots;
 pub mod stats;
 pub mod store;
 pub mod tui;

@@ -43,6 +43,7 @@ use pound::Parse;
   /               : Open search modal
   s               : Change sort order
   r               : Toggle references / retained view
+  g               : Show GC roots keeping the path alive
   y               : Yank selected path to clipboard
   ?               : Show help
   q/Esc           : Quit / close modal"
@@ -217,6 +218,7 @@ fn main() -> Result<()> {
    } else {
       SizeUnits::Binary
    };
-   tui::run(env, units, &generations).context("running the terminal interface")?;
+   let local_store = opts.store.is_none();
+   tui::run(env, units, &generations, local_store).context("running the terminal interface")?;
    Ok(())
 }

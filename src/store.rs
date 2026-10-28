@@ -15,6 +15,7 @@ use std::{
       IndexMut,
    },
    process::{
+      ChildStdout,
       Command,
       ExitStatus,
       Stdio,
@@ -194,6 +195,17 @@ pub enum StoreError {
       #[source]
       cause:   serde_json::Error,
    },
+   #[error("reading {command} output")]
+   Read {
+      command: &'static str,
+      #[source]
+      cause:   io::Error,
+   },
+   #[error("unexpected {command} line: {line}")]
+   Line {
+      command: &'static str,
+      line:    String,
+   },
    #[error("{0} is not built, pass --derivation to inspect its derivation")]
    NotBuilt(String),
    #[error("{0} is not a store path")]
@@ -206,6 +218,22 @@ pub enum StoreError {
 fn run_json<S, V>(command: &'static str, cmd: &mut Command, seed: S) -> Result<V, StoreError>
 where
    S: for<'de> DeserializeSeed<'de, Value = V>,
+{
+   run_streaming(command, cmd, |stdout| {
+      seed
+         .deserialize(&mut serde_json::Deserializer::from_reader(stdout))
+         .map_err(|cause| StoreError::Parse { command, cause })
+   })
+}
+
+/// Run a Nix command and stream its stdout to `read`.
+pub fn run_streaming<V, F>(
+   command: &'static str,
+   cmd: &mut Command,
+   read: F,
+) -> Result<V, StoreError>
+where
+   F: FnOnce(&mut BufReader<ChildStdout>) -> Result<V, StoreError>,
 {
    let mut child = cmd
       .stdout(Stdio::piped())
@@ -221,31 +249,54 @@ where
          text
       })
    });
-   let parsed = child.stdout.take().map(|pipe| {
-      seed.deserialize(&mut serde_json::Deserializer::from_reader(BufReader::new(
-         pipe,
-      )))
-   });
-
-   let status = child
-      .wait()
-      .map_err(|cause| StoreError::Spawn { command, cause })?;
-   if !status.success() {
+   let failed = |status: ExitStatus| {
       let text = stderr.and_then(|t| t.join().ok()).unwrap_or_default();
-      return Err(StoreError::Failed {
+      StoreError::Failed {
          command,
          status,
          stderr: text.trim().trim_start_matches("error: ").to_string(),
+      }
+   };
+
+   let Some(pipe) = child.stdout.take() else {
+      let _ = child.kill();
+      let _ = child.wait();
+      return Err(StoreError::Read {
+         command,
+         cause: io::Error::other("no stdout"),
       });
-   }
-   match parsed {
-      Some(Ok(value)) => Ok(value),
-      Some(Err(cause)) => Err(StoreError::Parse { command, cause }),
-      None => {
-         Err(StoreError::Parse {
-            command,
-            cause: serde::de::Error::custom("no stdout"),
-         })
+   };
+   let mut reader = BufReader::new(pipe);
+
+   match read(&mut reader) {
+      Ok(value) => {
+         let _ = io::copy(&mut reader, &mut io::sink());
+         let status = child
+            .wait()
+            .map_err(|cause| StoreError::Spawn { command, cause })?;
+         if !status.success() {
+            return Err(failed(status));
+         }
+         Ok(value)
+      },
+      Err(StoreError::Parse { cause, .. }) if cause.is_eof() => {
+         drop(reader);
+         let status = child.wait().map_err(|waiting| {
+            StoreError::Spawn {
+               command,
+               cause: waiting,
+            }
+         })?;
+         if !status.success() {
+            return Err(failed(status));
+         }
+         Err(StoreError::Parse { command, cause })
+      },
+      Err(err) => {
+         drop(reader);
+         let _ = child.kill();
+         let _ = child.wait();
+         Err(err)
       },
    }
 }

@@ -95,6 +95,7 @@ completions up by hand, source the script nixtopsy prints.
 | `s`             | Cycle sort order (closure size → retained size → alphabetical) |
 | `r`             | Toggle the references and retained views                       |
 | `w`             | Show why-depends modal                                         |
+| `g`             | Show the GC roots keeping the selected path alive              |
 | `/`             | Search by name                                                 |
 | `y`             | Yank selected store path to clipboard                          |
 | `?`             | Show help                                                      |
@@ -114,6 +115,14 @@ a path's children are the paths that only it keeps alive. Because every path
 appears once, each subtree sums to its parent's retained size without
 double-counting shared dependencies. Paths kept alive by multiple roots stay at
 the top level, since removing any single root wouldn't free them.
+
+## GC roots
+
+Pressing `g` shows the GC roots keeping the selected path alive, including
+profile and `result` links under `/nix/var/nix/gcroots` and running processes
+that reference it. `nixtopsy` scans these directly first, which can't see other
+users' processes, then swaps in the full list once `nix-store --gc
+--print-roots` answers. Only roots in the loaded closure are checked.
 
 ## Development
 

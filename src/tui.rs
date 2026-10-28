@@ -1,8 +1,19 @@
 use std::{
-   collections::HashMap,
+   collections::{
+      BTreeMap,
+      BTreeSet,
+      HashMap,
+      HashSet,
+   },
    error::Error,
    io,
    mem,
+   sync::mpsc::{
+      self,
+      Receiver,
+      TryRecvError,
+   },
+   thread,
    time::{
       Duration,
       Instant,
@@ -68,6 +79,12 @@ use crate::{
       pretty_size,
    },
    index::InvertedIndex,
+   roots::{
+      self,
+      Holder,
+      Root,
+      Scan,
+   },
    stats::{
       PathStats,
       dominator_chain,
@@ -78,6 +95,7 @@ use crate::{
    store::{
       NodeId,
       StoreEnv,
+      StoreError,
       StorePath,
    },
 };
@@ -138,6 +156,45 @@ impl View {
          Self::Retained => " Retained ",
       }
    }
+}
+
+/// Background task polled by the UI loop.
+enum Pending<T> {
+   Running(Receiver<T>),
+   Done(T),
+   Crashed,
+}
+
+impl<T: Send + 'static> Pending<T> {
+   fn spawn<F>(work: F) -> Self
+   where
+      F: FnOnce() -> T + Send + 'static,
+   {
+      let (sender, receiver) = mpsc::channel();
+      thread::spawn(move || {
+         let _ = sender.send(work());
+      });
+      Self::Running(receiver)
+   }
+
+   /// Poll for completion, returning `true` if the state changed.
+   fn poll(&mut self) -> bool {
+      let Self::Running(receiver) = self else {
+         return false;
+      };
+      match receiver.try_recv() {
+         Ok(value) => *self = Self::Done(value),
+         Err(TryRecvError::Disconnected) => *self = Self::Crashed,
+         Err(TryRecvError::Empty) => return false,
+      }
+      true
+   }
+}
+
+/// GC root sources from the startup scan and the on-demand daemon query.
+struct RootSources {
+   scan:   Pending<Scan>,
+   daemon: Option<Pending<Result<Vec<Root>, StoreError>>>,
 }
 
 #[derive(Debug)]
@@ -225,6 +282,12 @@ enum Modal {
       results: Vec<NodeId>,
       state:   ListState,
    },
+   Roots {
+      subject: NodeId,
+      title:   String,
+      lines:   Vec<String>,
+      state:   ListState,
+   },
 }
 
 pub struct App {
@@ -238,6 +301,7 @@ pub struct App {
    view:            View,
    labels:          HashMap<NodeId, String>,
    cleanup:         Option<Cleanup>,
+   roots:           Option<RootSources>,
    retained_roots:  Vec<NodeId>,
    total_size:      u64,
    sort_order:      SortOrder,
@@ -250,7 +314,20 @@ pub struct App {
 
 impl App {
    #[must_use]
-   pub fn new(env: StoreEnv<PathStats>, units: SizeUnits, generations: &[Generation]) -> Self {
+   pub fn new(
+      env: StoreEnv<PathStats>,
+      units: SizeUnits,
+      generations: &[Generation],
+      local_store: bool,
+   ) -> Self {
+      let root_sources = local_store.then(|| {
+         let store = env.store.clone();
+         RootSources {
+            scan:   Pending::spawn(move || roots::scan(&store)),
+            daemon: None,
+         }
+      });
+
       let roots = env
          .roots
          .iter()
@@ -324,6 +401,7 @@ impl App {
          view: View::References,
          labels,
          cleanup,
+         roots: root_sources,
          retained_roots,
          total_size,
          sort_order: default_sort,
@@ -515,6 +593,181 @@ impl App {
       });
    }
 
+   fn open_roots(&mut self) {
+      let Some(subject) = self.selected_id() else {
+         return;
+      };
+      let Some(sources) = &mut self.roots else {
+         self.modal = Some(Modal::Notice {
+            title: "GC roots".to_string(),
+            body:  "GC roots are only known for the local store.".to_string(),
+         });
+         return;
+      };
+      if !matches!(
+         sources.daemon,
+         Some(Pending::Running(_) | Pending::Done(Ok(_)))
+      ) {
+         let store = self.env.store.clone();
+         let wanted = self
+            .env
+            .all()
+            .map(|sp| sp.name.name.clone())
+            .collect::<HashSet<String>>();
+         sources.daemon = Some(Pending::spawn(move || roots::ask_daemon(&store, &wanted)));
+      }
+
+      let (title, lines) = self.roots_listing(subject);
+      self.modal = Some(Modal::Roots {
+         subject,
+         title,
+         lines,
+         state: ListState::default().with_selected(Some(0)),
+      });
+   }
+
+   /// Poll background GC root scans, returning `true` if the modal changed.
+   fn poll_roots(&mut self) -> bool {
+      let Some(sources) = &mut self.roots else {
+         return false;
+      };
+      let scanned = sources.scan.poll();
+      let asked = sources.daemon.as_mut().is_some_and(Pending::poll);
+      if !(scanned || asked) {
+         return false;
+      }
+      let Some(Modal::Roots { subject, .. }) = self.modal else {
+         return false;
+      };
+      let (title, lines) = self.roots_listing(subject);
+      if let Some(Modal::Roots {
+         title: shown_title,
+         lines: shown_lines,
+         state,
+         ..
+      }) = &mut self.modal
+      {
+         state.select(if lines.is_empty() {
+            None
+         } else {
+            state.selected().map(|i| i.min(lines.len() - 1))
+         });
+         *shown_title = title;
+         *shown_lines = lines;
+      }
+      true
+   }
+
+   /// Build the title and rows for the GC roots modal.
+   fn roots_listing(&self, subject: NodeId) -> (String, Vec<String>) {
+      let short = self.env.get(subject).name.short();
+      let Some(sources) = &self.roots else {
+         return (format!(" GC roots of {short} "), Vec::new());
+      };
+
+      let mut notes = Vec::new();
+      let found = match (&sources.daemon, &sources.scan) {
+         (Some(Pending::Done(Ok(all))), _) => Some(all.as_slice()),
+         (_, Pending::Done(scan)) => {
+            if scan.hidden_processes > 0 {
+               notes.push(format!(
+                  "{} processes of other users are hidden.",
+                  scan.hidden_processes
+               ));
+            }
+            if scan.hidden_links > 0 {
+               notes.push(format!(
+                  "{} links point into directories this user cannot read.",
+                  scan.hidden_links
+               ));
+            }
+            for (dir, cause) in &scan.unreadable {
+               notes.push(format!("Cannot list {}: {cause}", dir.display()));
+            }
+            Some(scan.roots.as_slice())
+         },
+         (_, Pending::Running(_)) => {
+            notes.push("Scanning gcroots and /proc…".to_string());
+            None
+         },
+         (_, Pending::Crashed) => {
+            notes.push("The gcroots and /proc scan crashed.".to_string());
+            None
+         },
+      };
+      match &sources.daemon {
+         Some(Pending::Running(_)) => {
+            notes.push("Asking nix-store --gc --print-roots for the full list…".to_string());
+         },
+         Some(Pending::Done(Err(failure))) => notes.push(error_chain(failure)),
+         Some(Pending::Crashed) => notes.push("nix-store --gc --print-roots crashed.".to_string()),
+         Some(Pending::Done(Ok(_))) | None => {},
+      }
+
+      let mut keeps = vec![false; self.env.paths.len()];
+      let mut stack = vec![subject];
+      while let Some(id) = stack.pop() {
+         if !keeps[id] {
+            keeps[id] = true;
+            stack.extend(&self.env.get(id).payload.immediate_parents);
+         }
+      }
+      let ids = self
+         .env
+         .enumerate()
+         .map(|(id, sp)| (sp.name.name.as_str(), id))
+         .collect::<HashMap<&str, NodeId>>();
+
+      let mut lines = Vec::new();
+      let mut processes = BTreeMap::<Option<&str>, BTreeSet<u32>>::new();
+      let mut censored = 0_usize;
+      for root in found.unwrap_or_default() {
+         let Some(&target) = ids.get(root.target.as_str()).filter(|&&id| keeps[id]) else {
+            continue;
+         };
+         match &root.holder {
+            Holder::Link(link) if target == subject => lines.push(link.display().to_string()),
+            Holder::Link(link) => {
+               let via = self.env.get(target).name.short();
+               lines.push(format!("{} → {via}", link.display()));
+            },
+            Holder::Process { command, pid } => {
+               processes
+                  .entry(command.as_deref())
+                  .or_default()
+                  .insert(*pid);
+            },
+            Holder::Censored(_) => censored += 1,
+         }
+      }
+
+      let title = if found.is_some() {
+         format!(
+            " GC roots of {short}: {} links, {} programs ",
+            lines.len(),
+            processes.len()
+         )
+      } else {
+         format!(" GC roots of {short} ")
+      };
+      for (command, pids) in processes {
+         let listed = pids.iter().map(u32::to_string).collect::<Vec<_>>();
+         lines.push(format!(
+            "{} (pid {})",
+            command.unwrap_or("unknown process"),
+            listed.join(", ")
+         ));
+      }
+      if censored > 0 {
+         lines.push(format!("{censored} roots the daemon does not name."));
+      }
+      if found.is_some() && lines.is_empty() {
+         lines.push("No root in the loaded closure reaches this path.".to_string());
+      }
+      lines.extend(notes);
+      (title, lines)
+   }
+
    fn open_search(&mut self) {
       let results = run_search(&self.index, "");
       let mut state = ListState::default();
@@ -612,6 +865,7 @@ w               : Open why-depends modal
 /               : Open search modal
 s               : Change sort order
 r               : Toggle references / retained view
+g               : Show GC roots keeping the path alive
 y               : Yank selected path to clipboard
 ?               : Show help
 q/Esc           : Quit / close modal"
@@ -621,6 +875,7 @@ pub fn run(
    env: StoreEnv<PathStats>,
    units: SizeUnits,
    generations: &[Generation],
+   local_store: bool,
 ) -> io::Result<()> {
    enable_raw_mode()?;
    let mut stdout = io::stdout();
@@ -628,7 +883,10 @@ pub fn run(
    let backend = CrosstermBackend::new(stdout);
    let mut terminal = Terminal::new(backend)?;
 
-   let result = run_app(&mut terminal, App::new(env, units, generations));
+   let result = run_app(
+      &mut terminal,
+      App::new(env, units, generations, local_store),
+   );
 
    disable_raw_mode()?;
    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
@@ -645,7 +903,7 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, mut app: App) 
       if dirty {
          terminal.draw(|f| draw(f, &mut app))?;
       }
-      dirty = timed;
+      dirty = timed || app.poll_roots();
       if event::poll(POLL_INTERVAL)? {
          dirty = true;
          match event::read()? {
@@ -672,6 +930,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
       KeyCode::Char('?') => app.open_help(),
       KeyCode::Char('w') => app.open_why_depends(),
       KeyCode::Char('/') => app.open_search(),
+      KeyCode::Char('g') => app.open_roots(),
       KeyCode::Char('y') => app.yank_selected(),
       KeyCode::Char('s') => app.cycle_sort(),
       KeyCode::Char('r') => app.toggle_view(),
@@ -807,6 +1066,37 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) -> bool {
                });
             },
          }
+      },
+      Modal::Roots {
+         subject,
+         title,
+         lines,
+         mut state,
+      } => {
+         match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => return false,
+            KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => {
+               move_list_down(&mut state, lines.len());
+            },
+            KeyCode::Char('k') | KeyCode::Up | KeyCode::BackTab => move_list_up(&mut state),
+            KeyCode::PageDown => {
+               for _ in 0..MODAL_PAGE_SIZE {
+                  move_list_down(&mut state, lines.len());
+               }
+            },
+            KeyCode::PageUp => {
+               for _ in 0..MODAL_PAGE_SIZE {
+                  move_list_up(&mut state);
+               }
+            },
+            _ => {},
+         }
+         app.modal = Some(Modal::Roots {
+            subject,
+            title,
+            lines,
+            state,
+         });
       },
       Modal::Search {
          mut left,
@@ -1318,6 +1608,20 @@ fn draw_modal(f: &mut Frame, screen: Rect, ctx: RenderCtx<'_>, modal: &mut Modal
          let highlight = Style::default().add_modifier(Modifier::REVERSED);
          render_window(f, inner, state, paths.len(), highlight, |i| {
             ListItem::new(render_path_line(ctx.env, &paths[i], *h_scroll))
+         });
+      },
+      Modal::Roots {
+         title,
+         lines,
+         state,
+         ..
+      } => {
+         let block = Block::default().borders(Borders::ALL).title(title.as_str());
+         let inner = block.inner(area);
+         f.render_widget(block, area);
+         let highlight = Style::default().add_modifier(Modifier::REVERSED);
+         render_window(f, inner, state, lines.len(), highlight, |i| {
+            ListItem::new(lines[i].as_str())
          });
       },
       Modal::Search {
