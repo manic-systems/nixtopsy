@@ -107,7 +107,7 @@ impl StoreName {
    /// Returns (hash-with-trailing-dash, rest).
    pub fn split_short(&self) -> (&str, &str) {
       self.name.find('-').map_or((self.name.as_str(), ""), |idx| {
-         (&self.name[..idx + 1], &self.name[idx + 1..])
+         (&self.name[..=idx], &self.name[idx + 1..])
       })
    }
 
@@ -217,8 +217,8 @@ struct RawInfo {
    signatures: Vec<String>,
 }
 
-/// Intermediate ingest type: refs are still string `StoreName`s. We convert to
-/// `Vec<NodeId>` in [`build_env`] after collecting all paths.
+/// Intermediate ingest type: refs are still string [`StoreName`]s. We convert
+/// to [`Vec<NodeId>`] in [`build_env`] after collecting all paths.
 pub struct RawPath {
    pub name:       StoreName,
    pub size:       u64,

@@ -1,7 +1,7 @@
 use std::{
    collections::{
+      BTreeMap,
       BTreeSet,
-      HashMap,
       HashSet,
       VecDeque,
    },
@@ -99,13 +99,13 @@ fn dominators(
    let mut idom = vec![Option::<usize>::None; order.len() + 1];
    idom[virtual_root] = Some(virtual_root);
 
-   let intersect = |idom: &[Option<usize>], mut a: usize, mut b: usize| {
+   let intersect = |doms: &[Option<usize>], mut a: usize, mut b: usize| {
       while a != b {
          while a < b {
-            a = idom[a].expect("processed nodes have a dominator");
+            a = doms[a].expect("processed nodes have a dominator");
          }
          while b < a {
-            b = idom[b].expect("processed nodes have a dominator");
+            b = doms[b].expect("processed nodes have a dominator");
          }
       }
       a
@@ -159,7 +159,7 @@ fn disambiguation_chars(env: &StoreEnv<()>) -> Vec<usize> {
    // Bucket NodeIds by their short text. For each bucket, find the smallest n
    // (step of 2) such that `short_with_disambiguation(n)` makes all names in
    // the bucket distinct.
-   let mut by_short = HashMap::<String, Vec<NodeId>>::new();
+   let mut by_short = BTreeMap::<String, Vec<NodeId>>::new();
    for (id, sp) in env.enumerate() {
       let (_, short) = sp.name.split_short();
       by_short.entry(short.to_string()).or_default().push(id);
@@ -319,7 +319,7 @@ pub fn why_depends(env: &StoreEnv<PathStats>, target: NodeId) -> Vec<Vec<NodeId>
 
    let mut out = Vec::<Vec<NodeId>>::new();
    let cap = 1_000_000;
-   let mut subtree_count = 0;
+   let mut subtree_count = 0_usize;
 
    for &root in &env.roots {
       if subtree_count >= 10_000 {

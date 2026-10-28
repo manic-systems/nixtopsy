@@ -41,7 +41,7 @@ struct Opts {
    /// profiles.
    #[pound(value_name = "INSTALLABLE")]
    installables: Vec<String>,
-   /// The URL of the Nix store, e.g. "daemon" or "https://cache.nixos.org".
+   /// The URL of the Nix store, e.g. "daemon" or a binary cache URL.
    ///
    /// See "nix help-stores" for supported store types and settings.
    #[pound(long, value_name = "STORE")]
@@ -132,10 +132,10 @@ fn profile_generations(
          continue;
       };
 
-      let target =
+      let resolved =
          fs::canonicalize(&link).map_err(|e| format!("resolving {}: {e}", link.display()))?;
-      let Some(target) = target.to_str() else {
-         return Err(format!("{} is not UTF-8", target.display()).into());
+      let Some(target) = resolved.to_str() else {
+         return Err(format!("{} is not UTF-8", resolved.display()).into());
       };
       let mut label = format!("#{number}");
       if current.file_name().and_then(|n| n.to_str()) == Some(file) {
@@ -182,8 +182,8 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
       file:       opts.file.as_deref(),
    };
 
-   let env = build_env(&seo, &installables)?;
-   let env = calculate_path_stats(&env);
+   let closure = build_env(&seo, &installables)?;
+   let env = calculate_path_stats(&closure);
 
    if opts.dot {
       println!("{}", to_dot(&env));

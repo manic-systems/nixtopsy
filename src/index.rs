@@ -1,14 +1,14 @@
 use std::collections::{
    BTreeMap,
+   BTreeSet,
    HashMap,
-   HashSet,
 };
 
 pub struct InvertedIndex<A> {
    elems:    BTreeMap<String, A>,
-   unigrams: HashMap<char, HashSet<String>>,
-   bigrams:  HashMap<(char, char), HashSet<String>>,
-   trigrams: HashMap<(char, char, char), HashSet<String>>,
+   unigrams: HashMap<char, BTreeSet<String>>,
+   bigrams:  HashMap<(char, char), BTreeSet<String>>,
+   trigrams: HashMap<(char, char, char), BTreeSet<String>>,
 }
 
 impl<A: Clone> InvertedIndex<A> {
@@ -54,12 +54,12 @@ impl<A: Clone> InvertedIndex<A> {
          .collect::<Vec<char>>();
       let lower_str = lower.iter().collect::<String>();
 
-      let candidates = match lower.len() {
+      let candidate_set = match lower.len() {
          0 => return self.elems.clone(),
          1 => self.unigrams.get(&lower[0]).cloned(),
          2 => self.bigrams.get(&(lower[0], lower[1])).cloned(),
          _ => {
-            let mut sets = Vec::<&HashSet<String>>::new();
+            let mut sets = Vec::<&BTreeSet<String>>::new();
             for w in lower.windows(3) {
                match self.trigrams.get(&(w[0], w[1], w[2])) {
                   Some(s) => sets.push(s),
@@ -76,7 +76,7 @@ impl<A: Clone> InvertedIndex<A> {
          },
       };
 
-      let Some(candidates) = candidates else {
+      let Some(candidates) = candidate_set else {
          return BTreeMap::new();
       };
 
@@ -102,7 +102,7 @@ impl<A: Clone> Default for InvertedIndex<A> {
 mod tests {
    use super::*;
 
-   fn naive_search(haystack: &BTreeMap<String, i32>, needle: &str) -> BTreeMap<String, i32> {
+   fn naive_search(haystack: &BTreeMap<String, usize>, needle: &str) -> BTreeMap<String, usize> {
       let needle_l = needle.to_lowercase();
       haystack
          .iter()
@@ -111,7 +111,7 @@ mod tests {
          .collect()
    }
 
-   fn check(haystack: BTreeMap<String, i32>, needle: &str) {
+   fn check(haystack: BTreeMap<String, usize>, needle: &str) {
       let mut idx = InvertedIndex::new();
       for (k, v) in &haystack {
          idx.insert(k.clone(), *v);
@@ -121,8 +121,12 @@ mod tests {
       assert_eq!(actual, expected, "needle={needle:?} haystack={haystack:?}");
    }
 
-   fn map(pairs: &[(&str, i32)]) -> BTreeMap<String, i32> {
-      pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+   fn map(keys: &[&str]) -> BTreeMap<String, usize> {
+      keys
+         .iter()
+         .enumerate()
+         .map(|(v, k)| (k.to_string(), v))
+         .collect()
    }
 
    #[test]
@@ -132,40 +136,37 @@ mod tests {
 
    #[test]
    fn empty_needle_returns_all() {
-      check(map(&[("foo", 1), ("bar", 2)]), "");
+      check(map(&["foo", "bar"]), "");
    }
 
    #[test]
    fn single_char_needle() {
-      check(map(&[("foo", 1), ("bar", 2), ("baz", 3)]), "f");
-      check(map(&[("foo", 1), ("bar", 2), ("baz", 3)]), "a");
-      check(map(&[("foo", 1), ("bar", 2), ("baz", 3)]), "z");
+      check(map(&["foo", "bar", "baz"]), "f");
+      check(map(&["foo", "bar", "baz"]), "a");
+      check(map(&["foo", "bar", "baz"]), "z");
    }
 
    #[test]
    fn case_insensitive() {
-      check(map(&[("Foo", 1), ("BAR", 2)]), "F");
-      check(map(&[("Foo", 1), ("BAR", 2)]), "f");
-      check(map(&[("Foo", 1), ("BAR", 2)]), "bar");
-      check(map(&[("Foo", 1), ("BAR", 2)]), "BaR");
+      check(map(&["Foo", "BAR"]), "F");
+      check(map(&["Foo", "BAR"]), "f");
+      check(map(&["Foo", "BAR"]), "bar");
+      check(map(&["Foo", "BAR"]), "BaR");
    }
 
    #[test]
    fn substring_match() {
-      check(map(&[("alphabet", 1), ("beta", 2), ("gamma", 3)]), "ab");
-      check(map(&[("alphabet", 1), ("beta", 2), ("gamma", 3)]), "et");
+      check(map(&["alphabet", "beta", "gamma"]), "ab");
+      check(map(&["alphabet", "beta", "gamma"]), "et");
    }
 
    #[test]
    fn long_needle() {
-      check(
-         map(&[("hello world", 1), ("hellow", 2), ("hell", 3)]),
-         "hellow",
-      );
+      check(map(&["hello world", "hellow", "hell"]), "hellow");
    }
 
    #[test]
    fn no_match() {
-      check(map(&[("foo", 1), ("bar", 2)]), "xyz");
+      check(map(&["foo", "bar"]), "xyz");
    }
 }

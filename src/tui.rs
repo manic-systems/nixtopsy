@@ -81,6 +81,7 @@ use crate::{
 const HIGHLIGHT_DURATION: Duration = Duration::from_millis(500);
 const YANK_FEEDBACK_DURATION: Duration = Duration::from_millis(1500);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+const MODAL_PAGE_SIZE: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortOrder {
@@ -478,9 +479,9 @@ impl App {
 
       for window in route.windows(2) {
          let (parent, child) = (window[0], window[1]);
-         let sorted = sort_ids(&self.env, self.children(parent), so);
-         let sel = sorted.iter().position(|&id| id == child);
-         panes.push(Pane::from_items(sorted, sel));
+         let level = sort_ids(&self.env, self.children(parent), so);
+         let level_sel = level.iter().position(|&id| id == child);
+         panes.push(Pane::from_items(level, level_sel));
       }
 
       // Panes are root-first. Last pane = curr; second-to-last = prev; rest =
@@ -709,7 +710,7 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) -> bool {
                });
             },
             KeyCode::PageDown => {
-               for _ in 0..10 {
+               for _ in 0..MODAL_PAGE_SIZE {
                   move_list_down(&mut state, paths.len());
                }
                app.modal = Some(Modal::WhyDepends {
@@ -719,7 +720,7 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) -> bool {
                });
             },
             KeyCode::PageUp => {
-               for _ in 0..10 {
+               for _ in 0..MODAL_PAGE_SIZE {
                   move_list_up(&mut state);
                }
                app.modal = Some(Modal::WhyDepends {
@@ -1047,7 +1048,7 @@ fn build_row(
    } else {
       "✓ "
    };
-   let label = ctx.labels.get(&id).map_or_else(
+   let full_label = ctx.labels.get(&id).map_or_else(
       || {
          sp.name
             .short_with_disambiguation(stats.disambiguation_chars)
@@ -1101,12 +1102,12 @@ fn build_row(
       .sum::<usize>();
    let prefix_width = sig_prefix.chars().count();
    let room = usize::from(width).saturating_sub(prefix_width + size_visible_width + 2);
-   let label = if label.chars().count() > room && room > 1 {
-      let mut cut = label.chars().take(room - 1).collect::<String>();
+   let label = if full_label.chars().count() > room && room > 1 {
+      let mut cut = full_label.chars().take(room - 1).collect::<String>();
       cut.push('…');
       cut
    } else {
-      label
+      full_label
    };
    let label_width = label.chars().count();
 
