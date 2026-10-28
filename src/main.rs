@@ -1,6 +1,10 @@
 use std::{
    env,
    fs,
+   io::{
+      self,
+      Write as _,
+   },
    path::{
       Path,
       PathBuf,
@@ -14,6 +18,7 @@ use misstep::{
 };
 use nixtopsy::{
    hrfsize::SizeUnits,
+   json,
    stats::calculate_path_stats,
    store::{
       StoreEnvOptions,
@@ -66,8 +71,11 @@ struct Opts {
    #[pound(long)]
    si:           bool,
    /// Print the dependency graph in dot format.
-   #[pound(long)]
+   #[pound(long, conflicts_with = json)]
    dot:          bool,
+   /// Print path sizes, references, and dominators as JSON.
+   #[pound(long)]
+   json:         bool,
    /// Load all generations of PROFILE, e.g. /nix/var/nix/profiles/system.
    #[pound(long, value_name = "PROFILE", conflicts_with = file)]
    profile:      Option<PathBuf>,
@@ -190,9 +198,18 @@ fn main() -> Result<()> {
    let closure = build_env(&seo, &installables).context("loading the closure")?;
    let env = calculate_path_stats(closure);
 
-   if opts.dot {
-      println!("{}", to_dot(&env));
-      return Ok(());
+   if opts.dot || opts.json {
+      let mut stdout = io::stdout().lock();
+      let written = if opts.dot {
+         writeln!(stdout, "{}", to_dot(&env))
+      } else {
+         json::write(&env, &mut stdout)
+      };
+      // Ignore broken pipe when a downstream reader exits early.
+      return match written {
+         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+         other => other.context("writing to stdout").erase(),
+      };
    }
 
    let units = if opts.si {

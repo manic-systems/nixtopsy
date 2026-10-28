@@ -60,6 +60,9 @@ nixtopsy --profile /nix/var/nix/profiles/system
 # Print the dependency graph as Graphviz DOT
 nixtopsy --dot 'nixpkgs#hello'
 
+# Every path's sizes, references and dominator as JSON
+nixtopsy --json 'nixpkgs#hello' | jq '.paths | max_by(.retainedSize)'
+
 # Inspect build-time deps instead of the realized closure
 nixtopsy --derivation '.#'
 
