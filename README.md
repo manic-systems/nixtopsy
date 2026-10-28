@@ -4,6 +4,8 @@ Interactively dissect your Nix closures.
 
 ## Install
 
+nixtopsy requires Nix 2.35 or newer.
+
 Add this flake as an input to your system config:
 
 ```nix

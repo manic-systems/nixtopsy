@@ -126,9 +126,11 @@ impl StoreName {
    }
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+#[derive(Debug, Clone, Eq, PartialEq, Hash, Deserialize)]
 pub struct NixPathSignature {
+   #[serde(rename = "keyName")]
    pub key_name:  String,
+   #[serde(rename = "sig")]
    pub signature: String,
 }
 
@@ -194,18 +196,7 @@ pub struct PathInfoOpts<'a> {
    pub file:       Option<&'a str>,
 }
 
-fn parse_sig(raw: &str) -> Option<NixPathSignature> {
-   let (k, sig) = raw.split_once(':')?;
-   if k.is_empty() || sig.is_empty() {
-      return None;
-   }
-   Some(NixPathSignature {
-      key_name:  k.to_string(),
-      signature: sig.to_string(),
-   })
-}
-
-/// `nix path-info --json --json-format 2`, where an unbuilt path maps to
+/// `nix path-info --json --json-format 3`, where an unbuilt path maps to
 /// `null`.
 #[derive(Deserialize)]
 struct PathInfoOutput {
@@ -218,7 +209,7 @@ struct RawInfo {
    nar_size:   u64,
    references: Vec<String>,
    #[serde(default)]
-   signatures: Vec<String>,
+   signatures: Vec<NixPathSignature>,
 }
 
 /// Intermediate ingest type: refs are still string [`StoreName`]s. We convert
@@ -236,7 +227,7 @@ pub fn get_path_info(
    installables: &[String],
 ) -> Result<Vec<RawPath>, DynErr> {
    let mut cmd = Command::new("nix");
-   cmd.args(["path-info", "--json", "--json-format", "2"]);
+   cmd.args(["path-info", "--json", "--json-format", "3"]);
    if opts.impure {
       cmd.arg("--impure");
    }
@@ -298,13 +289,12 @@ pub fn get_path_info(
             refs.push(n);
          }
       }
-      let signatures = raw.signatures.iter().filter_map(|s| parse_sig(s)).collect();
 
       result.push(RawPath {
          name,
          size: raw.nar_size,
          refs,
-         signatures,
+         signatures: raw.signatures,
       });
    }
 
