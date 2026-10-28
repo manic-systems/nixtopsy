@@ -1,8 +1,11 @@
-use std::collections::{
-   BTreeSet,
-   HashMap,
-   HashSet,
-   VecDeque,
+use std::{
+   collections::{
+      BTreeSet,
+      HashMap,
+      HashSet,
+      VecDeque,
+   },
+   mem,
 };
 
 use crate::store::{
@@ -17,41 +20,127 @@ pub struct PathStats {
    pub total_size:           u64,
    pub added_size:           u64,
    pub immediate_parents:    Vec<NodeId>,
+   /// [`None`] when kept alive directly by one or more roots.
+   pub dominator:            Option<NodeId>,
+   pub dominated:            Vec<NodeId>,
    pub disambiguation_chars: usize,
 }
 
-/// For each node, the set of all transitive refs (descendants) along with their
-/// NAR sizes, deduplicated. This is used to compute the closure size.
-fn intermediate_refs(env: &StoreEnv<()>) -> Vec<HashMap<NodeId, u64>> {
-   let mut all_refs = std::iter::repeat_with(HashMap::<NodeId, u64>::new)
-      .take(env.paths.len())
-      .collect::<Vec<_>>();
-
-   // bottom_up gives us post-order visitation; we populate the side table from
-   // the closure.
-   let _ = bottom_up::<_, (), _>(env, |id, sp, _| {
-      let mut combined = HashMap::<NodeId, u64>::new();
-      for &r in &sp.refs {
-         combined.insert(r, env.get(r).size);
-         for (k, v) in &all_refs[r] {
-            combined.insert(*k, *v);
+/// Postorder traversal of paths reachable from `env.roots`.
+fn postorder<P>(env: &StoreEnv<P>) -> Vec<NodeId> {
+   let mut visited = vec![false; env.paths.len()];
+   let mut order = Vec::with_capacity(env.paths.len());
+   let mut stack = Vec::<(NodeId, usize)>::new();
+   for &root in &env.roots {
+      if visited[root] {
+         continue;
+      }
+      visited[root] = true;
+      stack.push((root, 0));
+      while let Some((id, next)) = stack.last_mut() {
+         if let Some(&child) = env.get(*id).refs.get(*next) {
+            *next += 1;
+            if !visited[child] {
+               visited[child] = true;
+               stack.push((child, 0));
+            }
+         } else {
+            order.push(*id);
+            stack.pop();
          }
       }
-      all_refs[id] = combined;
-   });
-
-   all_refs
+   }
+   order
 }
 
-fn calculate_env_size(env: &StoreEnv<()>, refs: &[HashMap<NodeId, u64>]) -> u64 {
-   let mut combined = HashMap::<NodeId, u64>::new();
-   for &root in &env.roots {
-      combined.insert(root, env.get(root).size);
-      for (k, v) in &refs[root] {
-         combined.insert(*k, *v);
+/// Compute closure sizes using per-path bitsets.
+fn closure_sizes(env: &StoreEnv<()>, order: &[NodeId]) -> Vec<u64> {
+   let words = order.len().div_ceil(64);
+   let size_by_rank = order
+      .iter()
+      .map(|&id| env.get(id).size)
+      .collect::<Vec<u64>>();
+   let mut sets = vec![Vec::<u64>::new(); env.paths.len()];
+   let mut sizes = vec![0; env.paths.len()];
+   for (own, &id) in order.iter().enumerate() {
+      let mut set = vec![0_u64; words];
+      set[own / 64] |= 1 << (own % 64);
+      for &r in &env.get(id).refs {
+         for (word, child) in set.iter_mut().zip(&sets[r]) {
+            *word |= child;
+         }
+      }
+
+      let mut total = 0;
+      for (index, &word) in set.iter().enumerate() {
+         if word == 0 {
+            continue;
+         }
+         for bit in 0..64 {
+            if word & (1 << bit) != 0 {
+               total += size_by_rank[index * 64 + bit];
+            }
+         }
+      }
+      sizes[id] = total;
+      sets[id] = set;
+   }
+   sizes
+}
+
+/// Cooper, Harvey and Kennedy, "A Simple, Fast Dominance Algorithm" (2001).
+fn dominators(
+   order: &[NodeId],
+   rank: &[usize],
+   parents: &[BTreeSet<NodeId>],
+   is_root: &[bool],
+) -> Vec<Option<NodeId>> {
+   let virtual_root = order.len();
+   let mut idom = vec![Option::<usize>::None; order.len() + 1];
+   idom[virtual_root] = Some(virtual_root);
+
+   let intersect = |idom: &[Option<usize>], mut a: usize, mut b: usize| {
+      while a != b {
+         while a < b {
+            a = idom[a].expect("processed nodes have a dominator");
+         }
+         while b < a {
+            b = idom[b].expect("processed nodes have a dominator");
+         }
+      }
+      a
+   };
+
+   // Store graphs are acyclic, so the first pass settles every node and the
+   // second only confirms it.
+   let mut changed = true;
+   while changed {
+      changed = false;
+      for own in (0..order.len()).rev() {
+         let id = order[own];
+         let preds = parents[id]
+            .iter()
+            .map(|&p| rank[p])
+            .chain(is_root[id].then_some(virtual_root));
+         let mut new = None;
+         for pred in preds {
+            if idom.get(pred).copied().flatten().is_none() {
+               continue;
+            }
+            new = Some(new.map_or(pred, |cur| intersect(&idom, pred, cur)));
+         }
+         if new != idom[own] {
+            idom[own] = new;
+            changed = true;
+         }
       }
    }
-   combined.values().sum()
+
+   let mut out = vec![None; rank.len()];
+   for (own, &id) in order.iter().enumerate() {
+      out[id] = idom[own].filter(|&d| d != virtual_root).map(|d| order[d]);
+   }
+   out
 }
 
 fn immediate_parents_map(env: &StoreEnv<()>) -> Vec<BTreeSet<NodeId>> {
@@ -113,35 +202,40 @@ fn all_unique(names: &[&StoreName], n: usize) -> bool {
 }
 
 pub fn calculate_path_stats(env: &StoreEnv<()>) -> StoreEnv<PathStats> {
-   let refs = intermediate_refs(env);
-   let total = calculate_env_size(env, &refs);
+   let order = postorder(env);
+   let mut rank = vec![usize::MAX; env.paths.len()];
+   for (own, &id) in order.iter().enumerate() {
+      rank[id] = own;
+   }
+   let mut is_root = vec![false; env.paths.len()];
+   for &root in &env.roots {
+      is_root[root] = true;
+   }
+
    let parents = immediate_parents_map(env);
+   let closure = closure_sizes(env, &order);
+   let idom = dominators(&order, &rank, &parents, &is_root);
    let disamb = disambiguation_chars(env);
 
-   bottom_up::<_, PathStats, _>(env, |id, sp, _children| {
-      // Closure size = own size + sum of all transitive refs.
-      let own = sp.size;
-      let transitive = refs[id].values().sum::<u64>();
+   let mut added = env.paths.iter().map(|sp| sp.size).collect::<Vec<u64>>();
+   let mut dominated = vec![Vec::<NodeId>::new(); env.paths.len()];
+   for &id in &order {
+      if let Some(dom) = idom[id] {
+         added[dom] += added[id];
+         dominated[dom].push(id);
+      }
+   }
 
-      // Added size = total - size of graph excluding this node.
-      let excluded = fetch_refs_size(env, id);
-      let added = total.saturating_sub(excluded);
-
-      let immediate = parents[id].iter().copied().collect::<Vec<NodeId>>();
-      let chars = disamb[id];
-
+   bottom_up::<(), PathStats, _>(env, |id, _, _| {
       PathStats {
-         total_size:           own + transitive,
-         added_size:           added,
-         immediate_parents:    immediate,
-         disambiguation_chars: chars,
+         total_size:           closure[id],
+         added_size:           added[id],
+         immediate_parents:    parents[id].iter().copied().collect(),
+         dominator:            idom[id],
+         dominated:            mem::take(&mut dominated[id]),
+         disambiguation_chars: disamb[id],
       }
    })
-}
-
-fn fetch_refs_size(env: &StoreEnv<()>, exclude: NodeId) -> u64 {
-   let collected = env.fetch_refs(|id| id != exclude, &env.roots);
-   collected.iter().map(|sp| sp.size).sum()
 }
 
 /// Returns the shortest path from some root to `target`, in root-first order.

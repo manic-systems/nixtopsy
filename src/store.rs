@@ -427,31 +427,6 @@ impl<P> StoreEnv<P> {
    pub fn get_roots(&self) -> Vec<&StorePath<P>> {
       self.roots.iter().map(|&id| self.get(id)).collect()
    }
-
-   /// DFS over the graph collecting all paths reachable from `starts` for which
-   /// `predicate(id)` is true. This returns paths in DFS pre-order.
-   pub fn fetch_refs<F>(&self, predicate: F, starts: &[NodeId]) -> Vec<&StorePath<P>>
-   where
-      F: Fn(NodeId) -> bool,
-   {
-      let mut acc = Vec::<&StorePath<P>>::new();
-      let mut visited = vec![false; self.paths.len()];
-      let mut stack = starts.iter().rev().copied().collect::<Vec<NodeId>>();
-      while let Some(id) = stack.pop() {
-         if visited[id] || !predicate(id) {
-            continue;
-         }
-         visited[id] = true;
-         let sp = &self.paths[id];
-         acc.push(sp);
-         for &r in sp.refs.iter().rev() {
-            if !visited[r] {
-               stack.push(r);
-            }
-         }
-      }
-      acc
-   }
 }
 
 /// A bottom-up fold over the dependency graph.
