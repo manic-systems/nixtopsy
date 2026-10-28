@@ -1,4 +1,5 @@
 use std::{
+   collections::HashMap,
    io,
    mem,
    time::{
@@ -216,6 +217,7 @@ pub struct App {
    parents:         Vec<Pane>,
    modal:           Option<Modal>,
    view:            View,
+   labels:          HashMap<NodeId, String>,
    retained_roots:  Vec<NodeId>,
    total_size:      u64,
    sort_order:      SortOrder,
@@ -227,7 +229,20 @@ pub struct App {
 }
 
 impl App {
-   pub fn new(env: StoreEnv<PathStats>, units: SizeUnits) -> Self {
+   pub fn new(
+      env: StoreEnv<PathStats>,
+      units: SizeUnits,
+      root_labels: &[(String, String)],
+   ) -> Self {
+      let labels = env
+         .roots
+         .iter()
+         .filter_map(|&id| {
+            let path = env.get(id).name.to_path(&env.store);
+            let (_, label) = root_labels.iter().find(|(p, _)| *p == path)?;
+            Some((id, label.clone()))
+         })
+         .collect();
       let mut idx = InvertedIndex::<NodeId>::new();
       for (id, sp) in env.enumerate() {
          idx.insert(sp.name.name.clone(), id);
@@ -252,6 +267,7 @@ impl App {
          parents: Vec::new(),
          modal: None,
          view: View::References,
+         labels,
          retained_roots,
          total_size,
          sort_order: default_sort,
@@ -536,14 +552,18 @@ y               : Yank selected path to clipboard
 q/Esc           : Quit / close modal"
 }
 
-pub fn run(env: StoreEnv<PathStats>, units: SizeUnits) -> io::Result<()> {
+pub fn run(
+   env: StoreEnv<PathStats>,
+   units: SizeUnits,
+   root_labels: &[(String, String)],
+) -> io::Result<()> {
    enable_raw_mode()?;
    let mut stdout = io::stdout();
    execute!(stdout, EnterAlternateScreen)?;
    let backend = CrosstermBackend::new(stdout);
    let mut terminal = Terminal::new(backend)?;
 
-   let result = run_app(&mut terminal, env, units);
+   let result = run_app(&mut terminal, App::new(env, units, root_labels));
 
    disable_raw_mode()?;
    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
@@ -551,13 +571,7 @@ pub fn run(env: StoreEnv<PathStats>, units: SizeUnits) -> io::Result<()> {
    result
 }
 
-fn run_app(
-   terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-   env: StoreEnv<PathStats>,
-   units: SizeUnits,
-) -> io::Result<()> {
-   let mut app = App::new(env, units);
-
+fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, mut app: App) -> io::Result<()> {
    let mut dirty = true;
    loop {
       // Keep redrawing while timed status messages are active so they clear on
@@ -873,6 +887,7 @@ fn draw(f: &mut Frame, app: &mut App) {
    if let Some(modal) = app.modal.as_mut() {
       let ctx = RenderCtx {
          env:        &app.env,
+         labels:     &app.labels,
          units:      app.units,
          view:       app.view,
          total_size: app.total_size,
@@ -905,6 +920,7 @@ fn draw_panes(f: &mut Frame, area: Rect, app: &mut App) {
 
    let ctx = RenderCtx {
       env:        &app.env,
+      labels:     &app.labels,
       units:      app.units,
       view:       app.view,
       total_size: app.total_size,
@@ -951,6 +967,7 @@ fn render_vbar(f: &mut Frame, area: Rect) {
 #[derive(Clone, Copy)]
 struct RenderCtx<'a> {
    env:        &'a StoreEnv<PathStats>,
+   labels:     &'a HashMap<NodeId, String>,
    units:      SizeUnits,
    view:       View,
    total_size: u64,
@@ -1030,9 +1047,13 @@ fn build_row(
    } else {
       "✓ "
    };
-   let label = sp
-      .name
-      .short_with_disambiguation(stats.disambiguation_chars);
+   let label = ctx.labels.get(&id).map_or_else(
+      || {
+         sp.name
+            .short_with_disambiguation(stats.disambiguation_chars)
+      },
+      |tag| format!("{tag} {}", sp.name.short()),
+   );
 
    let total = pretty_size(stats.total_size, ctx.units);
    let added = pretty_size(stats.added_size, ctx.units);
@@ -1123,10 +1144,13 @@ fn draw_info(f: &mut Frame, area: Rect, app: &App) {
    };
 
    let (hash_part, short_part) = selected.name.split_short();
-   let name_line = Line::from(vec![
+   let mut name_line = Line::from(vec![
       Span::raw(hash_part.to_string()),
       Span::styled(short_part.to_string(), under_if(SortOrder::Alphabetical)),
    ]);
+   if let Some(tag) = app.labels.get(&selected_id) {
+      name_line.push_span(Span::raw(format!(" ({tag})")));
+   }
 
    let nar_size = pretty_size(selected.size, app.units);
    let closure = pretty_size(stats.total_size, app.units);

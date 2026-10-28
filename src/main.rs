@@ -2,7 +2,10 @@ use std::{
    env,
    error::Error,
    fs,
-   path::PathBuf,
+   path::{
+      Path,
+      PathBuf,
+   },
    process::ExitCode,
 };
 
@@ -59,6 +62,9 @@ struct Opts {
    /// Print the dependency graph in dot format.
    #[pound(long)]
    dot:          bool,
+   /// Load all generations of PROFILE, e.g. /nix/var/nix/profiles/system.
+   #[pound(long, value_name = "PROFILE", conflicts_with = file)]
+   profile:      Option<PathBuf>,
 }
 
 fn default_roots() -> Vec<String> {
@@ -97,8 +103,67 @@ fn is_valid_root(path: &PathBuf) -> bool {
    fs::metadata(path).is_ok_and(|m| m.is_dir())
 }
 
+/// `(store path, label)` per `<name>-<N>-link` beside `profile`, oldest first.
+fn profile_generations(
+   profile: &Path,
+) -> Result<Vec<(String, String)>, Box<dyn Error + Send + Sync>> {
+   let Some(base) = profile.file_name().and_then(|n| n.to_str()) else {
+      return Err(format!("{} is not a profile path", profile.display()).into());
+   };
+   let dir = profile
+      .parent()
+      .filter(|p| !p.as_os_str().is_empty())
+      .unwrap_or_else(|| Path::new("."));
+   let current =
+      fs::read_link(profile).map_err(|e| format!("reading profile {}: {e}", profile.display()))?;
+
+   let mut generations = Vec::new();
+   let entries = fs::read_dir(dir).map_err(|e| format!("listing {}: {e}", dir.display()))?;
+   for entry in entries {
+      let link = entry?.path();
+      let Some(file) = link.file_name().and_then(|n| n.to_str()) else {
+         continue;
+      };
+      let Some(number) = file
+         .strip_prefix(base)
+         .and_then(|rest| rest.strip_prefix('-')?.strip_suffix("-link"))
+         .and_then(|n| n.parse::<u64>().ok())
+      else {
+         continue;
+      };
+
+      let target =
+         fs::canonicalize(&link).map_err(|e| format!("resolving {}: {e}", link.display()))?;
+      let Some(target) = target.to_str() else {
+         return Err(format!("{} is not UTF-8", target.display()).into());
+      };
+      let mut label = format!("#{number}");
+      if current.file_name().and_then(|n| n.to_str()) == Some(file) {
+         label.push_str(" (current)");
+      }
+      generations.push((number, target.to_string(), label));
+   }
+
+   if generations.is_empty() {
+      return Err(format!("no generations of {} in {}", base, dir.display()).into());
+   }
+   generations.sort_unstable_by_key(|&(number, ..)| number);
+   Ok(generations
+      .into_iter()
+      .map(|(_, path, label)| (path, label))
+      .collect())
+}
+
 fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
-   let opts = Opts::parse();
+   let mut opts = Opts::parse();
+
+   let generations = match &opts.profile {
+      Some(profile) => profile_generations(profile)?,
+      None => Vec::new(),
+   };
+   opts
+      .installables
+      .extend(generations.iter().map(|(path, _)| path.clone()));
 
    let installables = if opts.installables.is_empty() {
       let roots = default_roots();
@@ -130,7 +195,7 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
    } else {
       SizeUnits::Binary
    };
-   tui::run(env, units)?;
+   tui::run(env, units, &generations)?;
    Ok(())
 }
 
