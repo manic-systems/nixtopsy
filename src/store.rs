@@ -1,10 +1,15 @@
 use std::{
    collections::{
-      BTreeMap,
       BTreeSet,
       HashMap,
    },
-   io,
+   fmt,
+   io::{
+      self,
+      BufReader,
+      Read as _,
+   },
+   marker::PhantomData,
    ops::{
       Index,
       IndexMut,
@@ -14,12 +19,20 @@ use std::{
       ExitStatus,
       Stdio,
    },
+   thread,
 };
 
 use flub::Error;
 use serde::{
    Deserialize,
-   de::DeserializeOwned,
+   Deserializer,
+   de::{
+      DeserializeSeed,
+      Error as _,
+      IgnoredAny,
+      MapAccess,
+      Visitor,
+   },
 };
 
 /// A representation of a compact index into [`StoreEnv::paths`].
@@ -189,26 +202,52 @@ pub enum StoreError {
    MissingFromClosure(String),
 }
 
-/// Runs a Nix command and parses its stdout as JSON.
-fn run_json<T>(command: &'static str, cmd: &mut Command) -> Result<T, StoreError>
+/// Stream a Nix command's stdout into a JSON `DeserializeSeed`.
+fn run_json<S, V>(command: &'static str, cmd: &mut Command, seed: S) -> Result<V, StoreError>
 where
-   T: DeserializeOwned,
+   S: for<'de> DeserializeSeed<'de, Value = V>,
 {
-   let out = cmd
+   let mut child = cmd
+      .stdout(Stdio::piped())
       .stderr(Stdio::piped())
-      .output()
+      .spawn()
       .map_err(|cause| StoreError::Spawn { command, cause })?;
-   if !out.status.success() {
+
+   // Drain stderr on a separate thread so a full pipe cannot deadlock the child.
+   let stderr = child.stderr.take().map(|mut pipe| {
+      thread::spawn(move || {
+         let mut text = String::new();
+         let _ = pipe.read_to_string(&mut text);
+         text
+      })
+   });
+   let parsed = child.stdout.take().map(|pipe| {
+      seed.deserialize(&mut serde_json::Deserializer::from_reader(BufReader::new(
+         pipe,
+      )))
+   });
+
+   let status = child
+      .wait()
+      .map_err(|cause| StoreError::Spawn { command, cause })?;
+   if !status.success() {
+      let text = stderr.and_then(|t| t.join().ok()).unwrap_or_default();
       return Err(StoreError::Failed {
          command,
-         status: out.status,
-         stderr: String::from_utf8_lossy(&out.stderr)
-            .trim()
-            .trim_start_matches("error: ")
-            .to_string(),
+         status,
+         stderr: text.trim().trim_start_matches("error: ").to_string(),
       });
    }
-   serde_json::from_slice(&out.stdout).map_err(|cause| StoreError::Parse { command, cause })
+   match parsed {
+      Some(Ok(value)) => Ok(value),
+      Some(Err(cause)) => Err(StoreError::Parse { command, cause }),
+      None => {
+         Err(StoreError::Parse {
+            command,
+            cause: serde::de::Error::custom("no stdout"),
+         })
+      },
+   }
 }
 
 pub fn get_store_dir(store_url: Option<&str>) -> Result<NixStore, StoreError> {
@@ -217,23 +256,8 @@ pub fn get_store_dir(store_url: Option<&str>) -> Result<NixStore, StoreError> {
    if let Some(url) = store_url {
       cmd.args(["--option", "store", url]);
    }
-   let dir = run_json::<String>("nix-instantiate", &mut cmd)?;
+   let dir = run_json("nix-instantiate", &mut cmd, PhantomData::<String>)?;
    Ok(NixStore::from_path(&dir))
-}
-
-pub struct PathInfoOpts<'a> {
-   pub recursive:  bool,
-   pub derivation: bool,
-   pub impure:     bool,
-   pub store_url:  Option<&'a str>,
-   pub file:       Option<&'a str>,
-}
-
-/// `nix path-info --json --json-format 3`, where an unbuilt path maps to
-/// `null`.
-#[derive(Deserialize)]
-struct PathInfoOutput {
-   info: BTreeMap<String, Option<RawInfo>>,
 }
 
 #[derive(Deserialize)]
@@ -245,20 +269,144 @@ struct RawInfo {
    signatures: Vec<NixPathSignature>,
 }
 
-/// Intermediate ingest type: refs are still string [`StoreName`]s. We convert
-/// to [`Vec<NodeId>`] in [`build_env`] after collecting all paths.
-pub struct RawPath {
-   pub name:       StoreName,
-   pub size:       u64,
-   pub refs:       Vec<StoreName>,
-   pub signatures: Vec<NixPathSignature>,
+struct Ingested {
+   size:       u64,
+   refs:       Vec<NodeId>,
+   signatures: Vec<NixPathSignature>,
 }
 
-pub fn get_path_info(
-   store: &NixStore,
-   opts: &PathInfoOpts,
-   installables: &[String],
-) -> Result<Vec<RawPath>, StoreError> {
+/// Interned paths from one `nix path-info` call, assigning each [`NodeId`] on
+/// first sight.
+#[derive(Default)]
+struct Closure {
+   ids:     HashMap<String, NodeId>,
+   names:   Vec<String>,
+   entries: Vec<Option<Ingested>>,
+   /// Top-level entries in output order.
+   listed:  Vec<NodeId>,
+   /// Original [`StoreError`] preserved across serde's string error.
+   failure: Option<StoreError>,
+}
+
+impl Closure {
+   fn intern(&mut self, bare: &str) -> Result<NodeId, StoreError> {
+      if bare.is_empty() || bare.contains('/') {
+         return Err(StoreError::NotStorePath(bare.to_string()));
+      }
+      if let Some(&id) = self.ids.get(bare) {
+         return Ok(id);
+      }
+      let id = NodeId(self.names.len());
+      self.ids.insert(bare.to_string(), id);
+      self.names.push(bare.to_string());
+      self.entries.push(None);
+      Ok(id)
+   }
+
+   fn add(&mut self, bare: String, entry: Option<RawInfo>) -> Result<(), StoreError> {
+      let Some(info) = entry else {
+         return Err(StoreError::NotBuilt(bare));
+      };
+      let id = self.intern(&bare)?;
+      let mut refs = Vec::with_capacity(info.references.len());
+      for reference in &info.references {
+         let target = self.intern(reference)?;
+         if target != id {
+            refs.push(target);
+         }
+      }
+      self.entries[id] = Some(Ingested {
+         size: info.nar_size,
+         refs,
+         signatures: info.signatures,
+      });
+      self.listed.push(id);
+      Ok(())
+   }
+}
+
+/// Deserialize `nix path-info --json --json-format 3` (`null` means unbuilt)
+/// into a [`Closure`].
+struct ClosureSeed<'a>(&'a mut Closure);
+
+impl<'de> DeserializeSeed<'de> for ClosureSeed<'_> {
+   type Value = ();
+
+   fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+   where
+      D: Deserializer<'de>,
+   {
+      deserializer.deserialize_map(self)
+   }
+}
+
+impl<'de> Visitor<'de> for ClosureSeed<'_> {
+   type Value = ();
+
+   fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+      formatter.write_str("nix path-info output")
+   }
+
+   fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
+   where
+      A: MapAccess<'de>,
+   {
+      while let Some(key) = map.next_key::<String>()? {
+         if key == "info" {
+            map.next_value_seed(InfoSeed(&mut *self.0))?;
+         } else {
+            map.next_value::<IgnoredAny>()?;
+         }
+      }
+      Ok(())
+   }
+}
+
+struct InfoSeed<'a>(&'a mut Closure);
+
+impl<'de> DeserializeSeed<'de> for InfoSeed<'_> {
+   type Value = ();
+
+   fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+   where
+      D: Deserializer<'de>,
+   {
+      deserializer.deserialize_map(self)
+   }
+}
+
+impl<'de> Visitor<'de> for InfoSeed<'_> {
+   type Value = ();
+
+   fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+      formatter.write_str("a map of store paths to path info")
+   }
+
+   fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
+   where
+      A: MapAccess<'de>,
+   {
+      while let Some(bare) = map.next_key::<String>()? {
+         let info = map.next_value::<Option<RawInfo>>()?;
+         if let Err(failure) = self.0.add(bare, info) {
+            let message = failure.to_string();
+            self.0.failure = Some(failure);
+            return Err(A::Error::custom(message));
+         }
+      }
+      Ok(())
+   }
+}
+
+struct PathInfoOpts<'a> {
+   recursive:  bool,
+   derivation: bool,
+   impure:     bool,
+   store_url:  Option<&'a str>,
+   file:       Option<&'a str>,
+}
+
+fn path_info(opts: &PathInfoOpts, installables: &[String]) -> Result<Closure, StoreError> {
    let mut cmd = Command::new("nix");
    cmd.args(["path-info", "--json", "--json-format", "3"]);
    if opts.impure {
@@ -277,47 +425,15 @@ pub fn get_path_info(
       cmd.args(["--file", file]);
    }
    cmd.args(["--extra-experimental-features", "nix-command flakes"]);
-   for inst in installables {
-      cmd.arg(inst);
+   cmd.args(installables);
+
+   let mut closure = Closure::default();
+   let parsed = run_json("nix path-info", &mut cmd, ClosureSeed(&mut closure));
+   if let Some(failure) = closure.failure.take() {
+      return Err(failure);
    }
-
-   let entries = run_json::<PathInfoOutput>("nix path-info", &mut cmd)?.info;
-
-   let from_bare = |bare: &str| -> Option<StoreName> {
-      // Bare names have no prefix
-      let mut full = store.as_str().to_string();
-      full.push_str(bare);
-      StoreName::from_path(store, &full)
-   };
-
-   let mut result = Vec::with_capacity(entries.len());
-   for (bare_path, value) in entries {
-      let Some(raw) = value else {
-         return Err(StoreError::NotBuilt(bare_path));
-      };
-
-      let Some(name) = from_bare(&bare_path) else {
-         return Err(StoreError::NotStorePath(bare_path));
-      };
-      let mut refs = Vec::<StoreName>::with_capacity(raw.references.len());
-      for r in raw.references {
-         let Some(n) = from_bare(&r) else {
-            return Err(StoreError::NotStorePath(r));
-         };
-         if n != name {
-            refs.push(n);
-         }
-      }
-
-      result.push(RawPath {
-         name,
-         size: raw.nar_size,
-         refs,
-         signatures: raw.signatures,
-      });
-   }
-
-   Ok(result)
+   parsed?;
+   Ok(closure)
 }
 
 pub struct StoreEnvOptions<'a> {
@@ -342,8 +458,7 @@ pub fn build_env(
       NixStore::Default
    };
 
-   let roots = get_path_info(
-      &store,
+   let listed = path_info(
       &PathInfoOpts {
          recursive:  false,
          derivation: opts.derivation,
@@ -353,14 +468,17 @@ pub fn build_env(
       },
       installables,
    )?;
-
-   let root_paths = roots
+   let root_names = listed
+      .listed
       .iter()
-      .map(|p| p.name.to_path(&store))
+      .map(|&id| listed.names[id].clone())
+      .collect::<Vec<String>>();
+   let root_paths = root_names
+      .iter()
+      .map(|name| format!("{}{name}", store.as_str()))
       .collect::<Vec<String>>();
 
-   let all = get_path_info(
-      &store,
+   let closure = path_info(
       &PathInfoOpts {
          recursive:  true,
          derivation: opts.derivation,
@@ -371,48 +489,39 @@ pub fn build_env(
       &root_paths,
    )?;
 
-   // Assign a `NodeId` to every path.
-   let mut by_name = HashMap::<StoreName, NodeId>::with_capacity(all.len());
-   for (i, p) in all.iter().enumerate() {
-      by_name.insert(p.name.clone(), NodeId(i));
-   }
-
-   // Resolve string refs to `NodeId`s and build the final `StorePath`s.
-   let mut paths = Vec::<StorePath<()>>::with_capacity(all.len());
-   for p in all {
-      let refs = p
-         .refs
-         .iter()
-         .map(|n| {
-            by_name
-               .get(n)
-               .copied()
-               .ok_or_else(|| StoreError::MissingFromClosure(n.name.clone()))
-         })
-         .collect::<Result<Vec<NodeId>, _>>()?;
-      paths.push(StorePath {
-         name: p.name,
-         size: p.size,
-         refs,
-         signatures: p.signatures,
-         payload: (),
-      });
-   }
-
-   let root_ids = roots
-      .iter()
-      .map(|r| {
-         by_name
-            .get(&r.name)
+   let roots = root_names
+      .into_iter()
+      .map(|name| {
+         closure
+            .ids
+            .get(&name)
             .copied()
-            .ok_or_else(|| StoreError::MissingFromClosure(r.name.name.clone()))
+            .ok_or(StoreError::MissingFromClosure(name))
       })
       .collect::<Result<Vec<NodeId>, _>>()?;
+
+   let paths = closure
+      .names
+      .into_iter()
+      .zip(closure.entries)
+      .map(|(name, slot)| {
+         let Some(entry) = slot else {
+            return Err(StoreError::MissingFromClosure(name));
+         };
+         Ok(StorePath {
+            name:       StoreName { name },
+            size:       entry.size,
+            refs:       entry.refs,
+            signatures: entry.signatures,
+            payload:    (),
+         })
+      })
+      .collect::<Result<Vec<_>, _>>()?;
 
    Ok(StoreEnv {
       store,
       paths,
-      roots: root_ids,
+      roots,
    })
 }
 
