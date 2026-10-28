@@ -101,7 +101,6 @@ impl SortOrder {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum View {
    References,
-   /// The dominator tree. Children are the paths only their parent keeps alive.
    Retained,
 }
 
@@ -559,11 +558,19 @@ fn run_app(
 ) -> io::Result<()> {
    let mut app = App::new(env, units);
 
+   let mut dirty = true;
    loop {
-      terminal
-         .draw(|f| draw(f, &mut app))
-         .map_err(|e| io::Error::other(format!("draw error: {e}")))?;
+      // Keep redrawing while timed status messages are active so they clear on
+      // expiry.
+      let timed = app.highlight_active() || app.yank_message().is_some();
+      if dirty {
+         terminal
+            .draw(|f| draw(f, &mut app))
+            .map_err(|e| io::Error::other(format!("draw error: {e}")))?;
+      }
+      dirty = timed;
       if event::poll(POLL_INTERVAL)? {
+         dirty = true;
          match event::read()? {
             Event::Key(k)
                if (k.kind == KeyEventKind::Press || k.kind == KeyEventKind::Repeat)
@@ -958,17 +965,46 @@ fn render_pane(
    highlight_sort: Option<SortOrder>,
    focused: bool,
 ) {
-   let rows = items
-      .iter()
-      .map(|&id| build_row(ctx, id, highlight_sort, area.width))
-      .collect::<Vec<ListItem>>();
-
-   let list = List::new(rows).highlight_style(if focused {
+   let highlight = if focused {
       Style::default().add_modifier(Modifier::REVERSED)
    } else {
       Style::default()
+   };
+   render_window(f, area, state, items.len(), highlight, |i| {
+      build_row(ctx, items[i], highlight_sort, area.width)
    });
-   f.render_stateful_widget(list, area, state);
+}
+
+/// Render only the visible slice of a [`List`] inside `area`.
+fn render_window<'a>(
+   f: &mut Frame,
+   area: Rect,
+   state: &mut ListState,
+   len: usize,
+   highlight: Style,
+   row: impl Fn(usize) -> ListItem<'a>,
+) {
+   let height = usize::from(area.height);
+   let selected = state.selected().filter(|&i| i < len);
+   let mut offset = state.offset().min(len.saturating_sub(1));
+   if let Some(i) = selected {
+      if i < offset {
+         offset = i;
+      } else if height > 0 && i >= offset + height {
+         offset = i + 1 - height;
+      }
+   }
+   *state.offset_mut() = offset;
+
+   let rows = (offset..len.min(offset + height))
+      .map(row)
+      .collect::<Vec<ListItem>>();
+   let mut window = ListState::default().with_selected(selected.map(|i| i - offset));
+   f.render_stateful_widget(
+      List::new(rows).highlight_style(highlight),
+      area,
+      &mut window,
+   );
 }
 
 fn build_row(
@@ -1170,13 +1206,10 @@ fn draw_modal(f: &mut Frame, screen: Rect, ctx: RenderCtx<'_>, modal: &mut Modal
          let block = Block::default().borders(Borders::ALL).title("why-depends");
          let inner = block.inner(area);
          f.render_widget(block, area);
-         let items = paths
-            .iter()
-            .map(|p| ListItem::new(render_path_line(ctx.env, p, *h_scroll)))
-            .collect::<Vec<ListItem>>();
-         let list =
-            List::new(items).highlight_style(Style::default().add_modifier(Modifier::REVERSED));
-         f.render_stateful_widget(list, inner, state);
+         let highlight = Style::default().add_modifier(Modifier::REVERSED);
+         render_window(f, inner, state, paths.len(), highlight, |i| {
+            ListItem::new(render_path_line(ctx.env, &paths[i], *h_scroll))
+         });
       },
       Modal::Search {
          left,
@@ -1198,13 +1231,10 @@ fn draw_modal(f: &mut Frame, screen: Rect, ctx: RenderCtx<'_>, modal: &mut Modal
          ]);
          f.render_widget(Paragraph::new(input_line), chunks[0]);
          let row_width = chunks[1].width;
-         let items = results
-            .iter()
-            .map(|&id| build_row(ctx, id, None, row_width))
-            .collect::<Vec<ListItem>>();
-         let list =
-            List::new(items).highlight_style(Style::default().add_modifier(Modifier::REVERSED));
-         f.render_stateful_widget(list, chunks[1], state);
+         let highlight = Style::default().add_modifier(Modifier::REVERSED);
+         render_window(f, chunks[1], state, results.len(), highlight, |i| {
+            build_row(ctx, results[i], None, row_width)
+         });
       },
    }
 }
