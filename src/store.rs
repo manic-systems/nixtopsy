@@ -1,5 +1,6 @@
 use std::{
    collections::{
+      BTreeMap,
       BTreeSet,
       HashMap,
    },
@@ -16,10 +17,6 @@ use std::{
 };
 
 use serde::Deserialize;
-use serde_json::{
-   Map,
-   Value,
-};
 
 /// A representation of a compact index into [`StoreEnv::paths`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -208,6 +205,13 @@ fn parse_sig(raw: &str) -> Option<NixPathSignature> {
    })
 }
 
+/// `nix path-info --json --json-format 2`, where an unbuilt path maps to
+/// `null`.
+#[derive(Deserialize)]
+struct PathInfoOutput {
+   info: BTreeMap<String, Option<RawInfo>>,
+}
+
 #[derive(Deserialize)]
 struct RawInfo {
    #[serde(rename = "narSize")]
@@ -265,11 +269,9 @@ pub fn get_path_info(
       )));
    }
 
-   let wrapper = serde_json::from_slice::<Map<String, Value>>(&out.stdout)
-      .map_err(|e| err(format!("parsing nix path-info output: {e}")))?;
-   let Some((_, Value::Object(entries))) = wrapper.into_iter().find(|(k, _)| k == "info") else {
-      return Err(err("unexpected nix path-info output: missing `info` field"));
-   };
+   let entries = serde_json::from_slice::<PathInfoOutput>(&out.stdout)
+      .map_err(|e| err(format!("parsing nix path-info output: {e}")))?
+      .info;
 
    let from_bare = |bare: &str| -> Option<StoreName> {
       // Bare names have no prefix
@@ -280,17 +282,11 @@ pub fn get_path_info(
 
    let mut result = Vec::with_capacity(entries.len());
    for (bare_path, value) in entries {
-      let raw = match value {
-         Value::Null => {
-            return Err(err(format!(
-               "Invalid path: {bare_path}. Make sure that it is built, or pass '--derivation' if \
-                you want to work on the derivation."
-            )));
-         },
-         v => {
-            serde_json::from_value::<RawInfo>(v)
-               .map_err(|e| err(format!("parsing path-info entry for {bare_path}: {e}")))?
-         },
+      let Some(raw) = value else {
+         return Err(err(format!(
+            "Invalid path: {bare_path}. Make sure that it is built, or pass '--derivation' if you \
+             want to work on the derivation."
+         )));
       };
 
       let name = from_bare(&bare_path)
