@@ -59,11 +59,13 @@ use crate::{
    clipboard,
    hrfsize::{
       SizeUnits,
+      pretty_percent,
       pretty_size,
    },
    index::InvertedIndex,
    stats::{
       PathStats,
+      dominator_chain,
       fmt_immediate_parents,
       shortest_path_to,
       why_depends,
@@ -92,6 +94,29 @@ impl SortOrder {
          Self::Alphabetical => Self::ClosureSize,
          Self::ClosureSize => Self::AddedSize,
          Self::AddedSize => Self::Alphabetical,
+      }
+   }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+   References,
+   /// The dominator tree. Children are the paths only their parent keeps alive.
+   Retained,
+}
+
+impl View {
+   const fn other(self) -> Self {
+      match self {
+         Self::References => Self::Retained,
+         Self::Retained => Self::References,
+      }
+   }
+
+   const fn title(self) -> &'static str {
+      match self {
+         Self::References => " References ",
+         Self::Retained => " Retained ",
       }
    }
 }
@@ -191,7 +216,11 @@ pub struct App {
    next:            Pane,
    parents:         Vec<Pane>,
    modal:           Option<Modal>,
+   view:            View,
+   retained_roots:  Vec<NodeId>,
+   total_size:      u64,
    sort_order:      SortOrder,
+   other_sort:      SortOrder,
    sort_changed_at: Option<Instant>,
    yanked:          Option<(Instant, String)>,
    last_page_size:  usize,
@@ -207,6 +236,12 @@ impl App {
 
       let default_sort = SortOrder::ClosureSize;
       let sorted_roots = sort_ids(&env, &env.roots, default_sort);
+      let retained_roots = env
+         .enumerate()
+         .filter(|(_, sp)| sp.payload.dominator.is_none())
+         .map(|(id, _)| id)
+         .collect();
+      let total_size = env.all().map(|sp| sp.size).sum();
 
       let curr = Pane::from_items(sorted_roots, Some(0));
       let mut app = Self {
@@ -217,7 +252,11 @@ impl App {
          next: Pane::empty(),
          parents: Vec::new(),
          modal: None,
+         view: View::References,
+         retained_roots,
+         total_size,
          sort_order: default_sort,
+         other_sort: SortOrder::AddedSize,
          sort_changed_at: None,
          yanked: None,
          last_page_size: 10,
@@ -251,12 +290,56 @@ impl App {
       out
    }
 
+   fn children(&self, id: NodeId) -> &[NodeId] {
+      let sp = self.env.get(id);
+      match self.view {
+         View::References => &sp.refs,
+         View::Retained => &sp.payload.dominated,
+      }
+   }
+
+   fn top_level(&self) -> &[NodeId] {
+      match self.view {
+         View::References => &self.env.roots,
+         View::Retained => &self.retained_roots,
+      }
+   }
+
+   fn route_to(&self, id: NodeId) -> Vec<NodeId> {
+      match self.view {
+         View::References => shortest_path_to(&self.env, id),
+         View::Retained => dominator_chain(&self.env, id),
+      }
+   }
+
+   fn set_view(&mut self, view: View) {
+      if self.view != view {
+         self.view = view;
+         mem::swap(&mut self.sort_order, &mut self.other_sort);
+      }
+   }
+
+   fn toggle_view(&mut self) {
+      let selected = self.selected_id();
+      self.set_view(self.view.other());
+      match selected.map(|id| self.route_to(id)) {
+         Some(route) if !route.is_empty() => self.select_route(route),
+         _ => {
+            let sorted = sort_ids(&self.env, self.top_level(), self.sort_order);
+            self.parents = Vec::new();
+            self.prev = Pane::empty();
+            self.curr = Pane::from_items(sorted, Some(0));
+            self.repopulate_next();
+         },
+      }
+   }
+
    fn repopulate_next(&mut self) {
       let Some(id) = self.curr.selected() else {
          self.next = Pane::empty();
          return;
       };
-      let sorted = sort_ids(&self.env, &self.env.get(id).refs, self.sort_order);
+      let sorted = sort_ids(&self.env, self.children(id), self.sort_order);
       self.next = Pane::from_items(sorted, Some(0));
    }
 
@@ -373,14 +456,14 @@ impl App {
       }
       let so = self.sort_order;
 
-      let sorted = sort_ids(&self.env, &self.env.roots, so);
+      let sorted = sort_ids(&self.env, self.top_level(), so);
       let sel = sorted.iter().position(|&id| id == route[0]);
       let mut panes = Vec::<Pane>::with_capacity(route.len());
       panes.push(Pane::from_items(sorted, sel));
 
       for window in route.windows(2) {
          let (parent, child) = (window[0], window[1]);
-         let sorted = sort_ids(&self.env, &self.env.get(parent).refs, so);
+         let sorted = sort_ids(&self.env, self.children(parent), so);
          let sel = sorted.iter().position(|&id| id == child);
          panes.push(Pane::from_items(sorted, sel));
       }
@@ -448,6 +531,7 @@ pub const fn help_text() -> &'static str {
 w               : Open why-depends modal
 /               : Open search modal
 s               : Change sort order
+r               : Toggle references / retained view
 y               : Yank selected path to clipboard
 ?               : Show help
 q/Esc           : Quit / close modal"
@@ -506,6 +590,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
       KeyCode::Char('/') => app.open_search(),
       KeyCode::Char('y') => app.yank_selected(),
       KeyCode::Char('s') => app.cycle_sort(),
+      KeyCode::Char('r') => app.toggle_view(),
       KeyCode::Char('h') | KeyCode::Left => app.move_left(),
       KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => {
          app.curr.move_down();
@@ -626,6 +711,7 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) -> bool {
                if let Some(idx) = state.selected()
                   && let Some(path) = paths.get(idx).cloned()
                {
+                  app.set_view(View::References);
                   app.select_route(path);
                }
             },
@@ -721,7 +807,7 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) -> bool {
                if let Some(idx) = state.selected()
                   && let Some(&id) = results.get(idx)
                {
-                  let route = shortest_path_to(&app.env, id);
+                  let route = app.route_to(id);
                   app.select_route(route);
                }
             },
@@ -779,15 +865,19 @@ fn draw(f: &mut Frame, app: &mut App) {
 
    if let Some(modal) = app.modal.as_mut() {
       let ctx = RenderCtx {
-         env:   &app.env,
-         units: app.units,
+         env:        &app.env,
+         units:      app.units,
+         view:       app.view,
+         total_size: app.total_size,
       };
       draw_modal(f, area, ctx, modal);
    }
 }
 
 fn draw_panes(f: &mut Frame, area: Rect, app: &mut App) {
-   let block = Block::default().borders(Borders::ALL);
+   let block = Block::default()
+      .borders(Borders::ALL)
+      .title(app.view.title());
    let inner = block.inner(area);
    f.render_widget(block, area);
 
@@ -807,8 +897,10 @@ fn draw_panes(f: &mut Frame, area: Rect, app: &mut App) {
    let highlight = app.highlight_active().then_some(app.sort_order);
 
    let ctx = RenderCtx {
-      env:   &app.env,
-      units: app.units,
+      env:        &app.env,
+      units:      app.units,
+      view:       app.view,
+      total_size: app.total_size,
    };
    render_pane(
       f,
@@ -851,8 +943,10 @@ fn render_vbar(f: &mut Frame, area: Rect) {
 /// The bits the per-row renderer needs that don't change between panes.
 #[derive(Clone, Copy)]
 struct RenderCtx<'a> {
-   env:   &'a StoreEnv<PathStats>,
-   units: SizeUnits,
+   env:        &'a StoreEnv<PathStats>,
+   units:      SizeUnits,
+   view:       View,
+   total_size: u64,
 }
 
 fn render_pane(
@@ -885,7 +979,10 @@ fn build_row(
 ) -> ListItem<'static> {
    let sp = ctx.env.get(id);
    let stats = &sp.payload;
-   let is_leaf = sp.refs.is_empty();
+   let is_leaf = match ctx.view {
+      View::References => sp.refs.is_empty(),
+      View::Retained => stats.dominated.is_empty(),
+   };
    let row_color = if is_leaf {
       Style::default().fg(Color::Blue)
    } else {
@@ -914,7 +1011,16 @@ fn build_row(
    };
 
    let mut size_spans = Vec::<Span<'static>>::new();
-   if is_leaf {
+   if ctx.view == View::Retained {
+      size_spans.push(Span::styled(
+         added,
+         under_if(SortOrder::AddedSize).patch(row_color),
+      ));
+      size_spans.push(Span::styled(
+         format!(" ({})", pretty_percent(stats.added_size, ctx.total_size)),
+         row_color,
+      ));
+   } else if is_leaf {
       let style = under_if(SortOrder::ClosureSize)
          .patch(under_if(SortOrder::AddedSize))
          .patch(row_color);
@@ -1007,7 +1113,16 @@ fn draw_info(f: &mut Frame, area: Rect, app: &App) {
       format!("Signatures: {}", names.join(", "))
    };
 
-   let parents_text = fmt_immediate_parents(&app.env, selected_id);
+   let parents_text = match (app.view, stats.dominator) {
+      (View::References, _) => fmt_immediate_parents(&app.env, selected_id),
+      (View::Retained, Some(dom)) => format!("Retained by: {}", app.env.get(dom).name.short()),
+      (View::Retained, None) if app.env.roots.contains(&selected_id) => {
+         "Retained by: nothing, this is a root".to_string()
+      },
+      (View::Retained, None) => {
+         "Retained by: several roots, so deleting any one root keeps it".to_string()
+      },
+   };
 
    let mut lines = vec![
       name_line,

@@ -35,6 +35,14 @@ pub fn pretty_size(bytes: u64, units: SizeUnits) -> String {
    }
 }
 
+pub fn pretty_percent(part: u64, whole: u64) -> String {
+   if whole == 0 {
+      return "0%".to_string();
+   }
+   let tenths = (u128::from(part) * 1000 + u128::from(whole) / 2) / u128::from(whole);
+   format!("{}.{}%", tenths / 10, tenths % 10)
+}
+
 #[cfg(test)]
 mod tests {
    use super::*;

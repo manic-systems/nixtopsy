@@ -28,6 +28,7 @@ use pound::Parse;
   w               : Open why-depends modal
   /               : Open search modal
   s               : Change sort order
+  r               : Toggle references / retained view
   y               : Yank selected path to clipboard
   ?               : Show help
   q/Esc           : Quit / close modal"

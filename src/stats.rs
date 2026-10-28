@@ -238,6 +238,18 @@ pub fn calculate_path_stats(env: &StoreEnv<()>) -> StoreEnv<PathStats> {
    })
 }
 
+/// Path from the top of the dominator tree down to `target`.
+pub fn dominator_chain(env: &StoreEnv<PathStats>, target: NodeId) -> Vec<NodeId> {
+   let mut chain = vec![target];
+   let mut cur = target;
+   while let Some(dom) = env.get(cur).payload.dominator {
+      chain.push(dom);
+      cur = dom;
+   }
+   chain.reverse();
+   chain
+}
+
 /// Returns the shortest path from some root to `target`, in root-first order.
 pub fn shortest_path_to(env: &StoreEnv<PathStats>, target: NodeId) -> Vec<NodeId> {
    let mut best = Option::<Vec<NodeId>>::None;
