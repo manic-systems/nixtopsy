@@ -1042,8 +1042,16 @@ fn build_row(
       .iter()
       .map(|s| s.content.chars().count())
       .sum::<usize>();
-   let label_width = label.chars().count();
    let prefix_width = sig_prefix.chars().count();
+   let room = usize::from(width).saturating_sub(prefix_width + size_visible_width + 2);
+   let label = if label.chars().count() > room && room > 1 {
+      let mut cut = label.chars().take(room - 1).collect::<String>();
+      cut.push('…');
+      cut
+   } else {
+      label
+   };
+   let label_width = label.chars().count();
 
    let pad_target =
       usize::from(width).saturating_sub(prefix_width + label_width + size_visible_width + 1);
