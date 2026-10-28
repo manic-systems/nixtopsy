@@ -90,15 +90,15 @@ const MODAL_PAGE_SIZE: usize = 10;
 pub enum SortOrder {
    Alphabetical,
    ClosureSize,
-   AddedSize,
+   RetainedSize,
 }
 
 impl SortOrder {
    const fn next(self) -> Self {
       match self {
          Self::Alphabetical => Self::ClosureSize,
-         Self::ClosureSize => Self::AddedSize,
-         Self::AddedSize => Self::Alphabetical,
+         Self::ClosureSize => Self::RetainedSize,
+         Self::RetainedSize => Self::Alphabetical,
       }
    }
 }
@@ -326,7 +326,7 @@ impl App {
          retained_roots,
          total_size,
          sort_order: default_sort,
-         other_sort: SortOrder::AddedSize,
+         other_sort: SortOrder::RetainedSize,
          sort_changed_at: None,
          yanked: None,
          last_page_size: 10,
@@ -577,7 +577,7 @@ fn compare_ids(
             .cmp(&bp.name.short().to_lowercase())
       },
       SortOrder::ClosureSize => bp.payload.total_size.cmp(&ap.payload.total_size),
-      SortOrder::AddedSize => bp.payload.added_size.cmp(&ap.payload.added_size),
+      SortOrder::RetainedSize => bp.payload.retained_size.cmp(&ap.payload.retained_size),
    }
 }
 
@@ -1126,7 +1126,7 @@ fn build_row(
    );
 
    let total = pretty_size(stats.total_size, ctx.units);
-   let added = pretty_size(stats.added_size, ctx.units);
+   let retained = pretty_size(stats.retained_size, ctx.units);
 
    let underline = Style::default().add_modifier(Modifier::UNDERLINED);
    let under_if = |so: SortOrder| {
@@ -1140,16 +1140,16 @@ fn build_row(
    let mut size_spans = Vec::<Span<'static>>::new();
    if ctx.view == View::Retained {
       size_spans.push(Span::styled(
-         added,
-         under_if(SortOrder::AddedSize).patch(row_color),
+         retained,
+         under_if(SortOrder::RetainedSize).patch(row_color),
       ));
       size_spans.push(Span::styled(
-         format!(" ({})", pretty_percent(stats.added_size, ctx.total_size)),
+         format!(" ({})", pretty_percent(stats.retained_size, ctx.total_size)),
          row_color,
       ));
    } else if is_leaf {
       let style = under_if(SortOrder::ClosureSize)
-         .patch(under_if(SortOrder::AddedSize))
+         .patch(under_if(SortOrder::RetainedSize))
          .patch(row_color);
       size_spans.push(Span::styled(total, style));
    } else {
@@ -1159,8 +1159,8 @@ fn build_row(
       ));
       size_spans.push(Span::styled(" (", row_color));
       size_spans.push(Span::styled(
-         added,
-         under_if(SortOrder::AddedSize).patch(row_color),
+         retained,
+         under_if(SortOrder::RetainedSize).patch(row_color),
       ));
       size_spans.push(Span::styled(")", row_color));
    }
@@ -1224,7 +1224,7 @@ fn draw_info(f: &mut Frame, area: Rect, app: &App) {
 
    let nar_size = pretty_size(selected.size, app.units);
    let closure = pretty_size(stats.total_size, app.units);
-   let added = pretty_size(stats.added_size, app.units);
+   let retained = pretty_size(stats.retained_size, app.units);
 
    let sizes_line = Line::from(vec![
       Span::raw(format!("NAR Size: {nar_size}")),
@@ -1235,8 +1235,8 @@ fn draw_info(f: &mut Frame, area: Rect, app: &App) {
       ),
       Span::raw(" | "),
       Span::styled(
-         format!("Added Size: {added}"),
-         under_if(SortOrder::AddedSize),
+         format!("Retained Size: {retained}"),
+         under_if(SortOrder::RetainedSize),
       ),
    ]);
 

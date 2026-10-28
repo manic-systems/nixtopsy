@@ -83,32 +83,32 @@ completions up by hand, source the script nixtopsy prints.
 
 ## Keybindings
 
-| Key             | Action                                                      |
-| --------------- | ----------------------------------------------------------- |
-| `hjkl` / arrows | Navigate panes                                              |
-| `j`/`k`         | Move selection up/down                                      |
-| `h`/`l`         | Move between parent/child panes                             |
-| `PgUp`/`PgDn`   | Page through long lists                                     |
-| `s`             | Cycle sort order (closure size → added size → alphabetical) |
-| `r`             | Toggle the references and retained views                    |
-| `w`             | Show why-depends modal                                      |
-| `/`             | Search by name                                              |
-| `y`             | Yank selected store path to clipboard                       |
-| `?`             | Show help                                                   |
-| `q` / `Esc`     | Quit or close modal                                         |
+| Key             | Action                                                         |
+| --------------- | -------------------------------------------------------------- |
+| `hjkl` / arrows | Navigate panes                                                 |
+| `j`/`k`         | Move selection up/down                                         |
+| `h`/`l`         | Move between parent/child panes                                |
+| `PgUp`/`PgDn`   | Page through long lists                                        |
+| `s`             | Cycle sort order (closure size → retained size → alphabetical) |
+| `r`             | Toggle the references and retained views                       |
+| `w`             | Show why-depends modal                                         |
+| `/`             | Search by name                                                 |
+| `y`             | Yank selected store path to clipboard                          |
+| `?`             | Show help                                                      |
+| `q` / `Esc`     | Quit or close modal                                            |
 
 ## Glossary
 
 - **NAR Size** - size of the store path itself.
 - **Closure Size** - total size of the store path and all transitive dependencies.
-- **Added Size** - size that disappears from the closure if this path is removed.
+- **Retained Size** - size that disappears from the closure if this path is removed.
   This is useful for finding what's actually pulling weight in your system.
 
 ## Retained view
 
 Pressing `r` switches from direct store references to the dominator tree, where
 a path's children are the paths that only it keeps alive. Because every path
-appears once, each subtree sums to its parent's added size without
+appears once, each subtree sums to its parent's retained size without
 double-counting shared dependencies. Paths kept alive by multiple roots stay at
 the top level, since removing any single root wouldn't free them.
 

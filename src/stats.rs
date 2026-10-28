@@ -14,7 +14,7 @@ use crate::store::{
 #[derive(Debug, Clone)]
 pub struct PathStats {
    pub total_size:           u64,
-   pub added_size:           u64,
+   pub retained_size:        u64,
    pub immediate_parents:    Vec<NodeId>,
    /// [`None`] when kept alive directly by one or more roots.
    pub dominator:            Option<NodeId>,
@@ -214,27 +214,27 @@ pub fn calculate_path_stats(env: StoreEnv<()>) -> StoreEnv<PathStats> {
    let idom = dominators(&order, &rank, &parents, &is_root);
    let disamb = disambiguation_chars(&env);
 
-   let mut added = env.paths.iter().map(|sp| sp.size).collect::<Vec<u64>>();
+   let mut retained = env.paths.iter().map(|sp| sp.size).collect::<Vec<u64>>();
    let mut dominated = vec![Vec::<NodeId>::new(); env.paths.len()];
    for &id in &order {
       if let Some(dom) = idom[id] {
-         added[dom] += added[id];
+         retained[dom] += retained[id];
          dominated[dom].push(id);
       }
    }
 
    let stats = closure
       .into_iter()
-      .zip(added)
+      .zip(retained)
       .zip(parents)
       .zip(idom)
       .zip(dominated)
       .zip(disamb)
       .map(
-         |(((((total_size, added_size), parent_set), dominator), children), chars)| {
+         |(((((total_size, retained_size), parent_set), dominator), children), chars)| {
             PathStats {
                total_size,
-               added_size,
+               retained_size,
                immediate_parents: parent_set.into_iter().collect(),
                dominator,
                dominated: children,
