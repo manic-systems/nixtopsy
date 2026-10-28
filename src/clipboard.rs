@@ -6,6 +6,7 @@ use std::{
    },
    process::{
       Command,
+      ExitStatus,
       Stdio,
    },
    time::{
@@ -13,6 +14,8 @@ use std::{
       Instant,
    },
 };
+
+use flub::Error;
 
 const TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -34,6 +37,44 @@ const COMMANDS: &[CmdEntry] = &[("pbcopy", &[])];
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 const COMMANDS: &[CmdEntry] = &[];
 
+#[derive(Debug, Error)]
+pub enum ToolError {
+   #[error("starting {tool}")]
+   Spawn {
+      tool:  &'static str,
+      #[source]
+      cause: io::Error,
+   },
+   #[error("writing to {tool}")]
+   Write {
+      tool:  &'static str,
+      #[source]
+      cause: io::Error,
+   },
+   #[error("waiting for {tool}")]
+   Wait {
+      tool:  &'static str,
+      #[source]
+      cause: io::Error,
+   },
+   #[error("{tool} failed with {status}")]
+   Failed {
+      tool:   &'static str,
+      status: ExitStatus,
+   },
+   #[error("{tool} timed out")]
+   TimedOut { tool: &'static str },
+}
+
+/// All clipboard tools and OSC 52 failed.
+#[derive(Debug, Error)]
+#[error("writing OSC 52")]
+pub struct CopyError {
+   pub tools: Vec<ToolError>,
+   #[source]
+   pub osc52: io::Error,
+}
+
 /// Delivery status from [`copy`].
 pub enum Copied {
    /// Copied via an external clipboard tool.
@@ -43,7 +84,7 @@ pub enum Copied {
 }
 
 /// Copy `text` using tmux, a local clipboard tool, or OSC 52.
-pub fn copy(text: &str) -> Result<Copied, Vec<String>> {
+pub fn copy(text: &str) -> Result<Copied, CopyError> {
    // Prefer tmux so it forwards to the outer terminal, and skip local tools over
    // SSH.
    let in_tmux = env::var_os("TMUX").is_some();
@@ -53,17 +94,19 @@ pub fn copy(text: &str) -> Result<Copied, Vec<String>> {
       .into_iter()
       .chain(COMMANDS.iter().copied().filter(|_| !over_ssh));
 
-   let mut errs = Vec::new();
-   for (cmd, args) in tools {
-      match run_one(cmd, args, text) {
+   let mut failures = Vec::new();
+   for (tool, args) in tools {
+      match run_one(tool, args, text) {
          Ok(()) => return Ok(Copied::Confirmed),
-         Err(e) => errs.push(format!("Running ({cmd:?}, {args:?}) {e}.")),
+         Err(failure) => failures.push(failure),
       }
    }
 
-   osc52(text).map(|()| Copied::Unconfirmed).map_err(|e| {
-      errs.push(format!("Writing OSC 52 failed with exception: {e}."));
-      errs
+   osc52(text).map(|()| Copied::Unconfirmed).map_err(|osc52| {
+      CopyError {
+         tools: failures,
+         osc52,
+      }
    })
 }
 
@@ -91,39 +134,38 @@ fn base64(bytes: &[u8]) -> String {
    out
 }
 
-fn run_one(cmd: &str, args: &[&str], text: &str) -> Result<(), String> {
-   let mut child = Command::new(cmd)
+fn run_one(tool: &'static str, args: &[&str], text: &str) -> Result<(), ToolError> {
+   let mut child = Command::new(tool)
       .args(args)
       .stdin(Stdio::piped())
       .stdout(Stdio::null())
       .stderr(Stdio::null())
       .spawn()
-      .map_err(|e| format!("failed with exception: {e}"))?;
+      .map_err(|cause| ToolError::Spawn { tool, cause })?;
 
-   if let Some(mut stdin) = child.stdin.take() {
-      stdin
-         .write_all(text.as_bytes())
-         .map_err(|e| format!("failed with exception: {e}"))?;
+   if let Some(mut stdin) = child.stdin.take()
+      && let Err(cause) = stdin.write_all(text.as_bytes())
+   {
+      drop(stdin);
+      let _ = child.kill();
+      let _ = child.wait();
+      return Err(ToolError::Write { tool, cause });
    }
 
    let start = Instant::now();
    loop {
       match child.try_wait() {
          Ok(Some(status)) if status.success() => return Ok(()),
-         Ok(Some(status)) => {
-            return Err(format!(
-               "failed with exit code {}",
-               status.code().unwrap_or(-1)
-            ));
-         },
+         Ok(Some(status)) => return Err(ToolError::Failed { tool, status }),
          Ok(None) => {
             if start.elapsed() >= TIMEOUT {
                let _ = child.kill();
-               return Err("timed out".to_string());
+               let _ = child.wait();
+               return Err(ToolError::TimedOut { tool });
             }
             std::thread::sleep(Duration::from_millis(20));
          },
-         Err(e) => return Err(format!("failed with exception: {e}")),
+         Err(cause) => return Err(ToolError::Wait { tool, cause }),
       }
    }
 }

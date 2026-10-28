@@ -1,5 +1,6 @@
 use std::{
    collections::HashMap,
+   error::Error,
    io,
    mem,
    time::{
@@ -468,14 +469,18 @@ impl App {
             let message = format!("Sent to the terminal clipboard over OSC 52: {path}");
             self.yanked = Some((Instant::now(), message));
          },
-         Err(errs) => {
+         Err(failure) => {
             let mut body = String::from("Cannot copy to clipboard:\n");
-            for e in &errs {
+            let lines = failure
+               .tools
+               .iter()
+               .map(|tool| error_chain(tool))
+               .chain([error_chain(&failure)]);
+            for line in lines {
                body.push_str("  ");
-               body.push_str(e);
+               body.push_str(&line);
                body.push('\n');
             }
-            body.push_str("Please report this as a bug.");
             self.modal = Some(Modal::Notice {
                title: "Error".to_string(),
                body,
@@ -638,9 +643,7 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, mut app: App) 
       // expiry.
       let timed = app.highlight_active() || app.yank_message().is_some();
       if dirty {
-         terminal
-            .draw(|f| draw(f, &mut app))
-            .map_err(|e| io::Error::other(format!("draw error: {e}")))?;
+         terminal.draw(|f| draw(f, &mut app))?;
       }
       dirty = timed;
       if event::poll(POLL_INTERVAL)? {
@@ -904,6 +907,18 @@ fn handle_modal_key(app: &mut App, key: KeyEvent) -> bool {
       },
    }
    false
+}
+
+/// Format `error` and its source chain.
+fn error_chain(error: &dyn Error) -> String {
+   let mut line = error.to_string();
+   let mut source = error.source();
+   while let Some(cause) = source {
+      line.push_str(": ");
+      line.push_str(&cause.to_string());
+      source = cause.source();
+   }
+   line
 }
 
 fn move_list_down(state: &mut ListState, len: usize) {
