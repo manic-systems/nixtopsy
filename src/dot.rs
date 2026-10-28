@@ -22,11 +22,10 @@ fn quote(s: &str) -> String {
 }
 
 fn needs_quoting(s: &str) -> bool {
-   if s.is_empty() {
-      return true;
-   }
    let mut chars = s.chars();
-   let first = chars.next().unwrap();
+   let Some(first) = chars.next() else {
+      return true;
+   };
    if !(first.is_ascii_alphabetic() || first == '_') {
       return true;
    }

@@ -66,13 +66,12 @@ impl<A: Clone> InvertedIndex<A> {
                   None => return BTreeMap::new(),
                }
             }
-            if sets.is_empty() {
-               None
-            } else {
-               let mut iter = sets.into_iter();
-               let first = iter.next().unwrap().clone();
-               Some(iter.fold(first, |acc, s| acc.intersection(s).cloned().collect()))
-            }
+            let mut iter = sets.into_iter();
+            iter.next().map(|first| {
+               iter.fold(first.clone(), |acc, s| {
+                  acc.intersection(s).cloned().collect()
+               })
+            })
          },
       };
 

@@ -183,7 +183,7 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
    };
 
    let closure = build_env(&seo, &installables)?;
-   let env = calculate_path_stats(&closure);
+   let env = calculate_path_stats(closure);
 
    if opts.dot {
       println!("{}", to_dot(&env));

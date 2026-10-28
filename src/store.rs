@@ -411,6 +411,18 @@ pub fn build_env(opts: &StoreEnvOptions, installables: &[String]) -> Result<Stor
    })
 }
 
+impl<P> StorePath<P> {
+   pub fn with_payload<Q>(self, payload: Q) -> StorePath<Q> {
+      StorePath {
+         name: self.name,
+         size: self.size,
+         refs: self.refs,
+         signatures: self.signatures,
+         payload,
+      }
+   }
+}
+
 impl<P> StoreEnv<P> {
    pub fn get(&self, id: NodeId) -> &StorePath<P> {
       &self.paths[id]
@@ -426,91 +438,6 @@ impl<P> StoreEnv<P> {
 
    pub fn get_roots(&self) -> Vec<&StorePath<P>> {
       self.roots.iter().map(|&id| self.get(id)).collect()
-   }
-}
-
-/// A bottom-up fold over the dependency graph.
-///
-/// Each node's new payload is computed from itself plus the new payloads of its
-/// references. The callback receives the current node's `StorePath` (with the
-/// old payload) plus references to the already-computed payloads of its direct
-/// refs.
-pub fn bottom_up<A, B, F>(env: &StoreEnv<A>, mut f: F) -> StoreEnv<B>
-where
-   F: FnMut(NodeId, &StorePath<A>, &[&B]) -> B,
-{
-   enum Frame {
-      Enter(NodeId),
-      Exit(NodeId),
-   }
-
-   let mut new_payloads = std::iter::repeat_with(|| Option::<B>::None)
-      .take(env.paths.len())
-      .collect::<Vec<_>>();
-
-   let mut stack = env
-      .roots
-      .iter()
-      .rev()
-      .copied()
-      .map(Frame::Enter)
-      .collect::<Vec<Frame>>();
-
-   while let Some(frame) = stack.pop() {
-      match frame {
-         Frame::Enter(id) => {
-            if new_payloads[id].is_some() {
-               continue;
-            }
-            let sp = env.get(id);
-            stack.push(Frame::Exit(id));
-            for &r in sp.refs.iter().rev() {
-               if new_payloads[r].is_none() {
-                  stack.push(Frame::Enter(r));
-               }
-            }
-         },
-         Frame::Exit(id) => {
-            if new_payloads[id].is_some() {
-               continue;
-            }
-            let sp = env.get(id);
-            let child_payloads = sp
-               .refs
-               .iter()
-               .map(|&r| {
-                  new_payloads[r]
-                     .as_ref()
-                     .expect("invariant: child not computed")
-               })
-               .collect::<Vec<&B>>();
-            let payload = f(id, sp, &child_payloads);
-            new_payloads[id] = Some(payload);
-         },
-      }
-   }
-
-   // All paths in env.paths are reachable from roots as we built `env` from a
-   // recursive `nix path-info` on roots, meaning every slot must be populated.
-   let new_paths = env
-      .paths
-      .iter()
-      .zip(new_payloads)
-      .map(|(sp, payload)| {
-         StorePath {
-            name:       sp.name.clone(),
-            size:       sp.size,
-            refs:       sp.refs.clone(),
-            signatures: sp.signatures.clone(),
-            payload:    payload.expect("invariant: unreachable node had no payload"),
-         }
-      })
-      .collect::<Vec<StorePath<B>>>();
-
-   StoreEnv {
-      store: env.store.clone(),
-      paths: new_paths,
-      roots: env.roots.clone(),
    }
 }
 

@@ -1,18 +1,14 @@
-use std::{
-   collections::{
-      BTreeMap,
-      BTreeSet,
-      HashSet,
-      VecDeque,
-   },
-   mem,
+use std::collections::{
+   BTreeMap,
+   BTreeSet,
+   HashSet,
+   VecDeque,
 };
 
 use crate::store::{
    NodeId,
    StoreEnv,
    StoreName,
-   bottom_up,
 };
 
 #[derive(Debug, Clone)]
@@ -61,7 +57,7 @@ fn closure_sizes(env: &StoreEnv<()>, order: &[NodeId]) -> Vec<u64> {
       .map(|&id| env.get(id).size)
       .collect::<Vec<u64>>();
    let mut sets = vec![Vec::<u64>::new(); env.paths.len()];
-   let mut sizes = vec![0; env.paths.len()];
+   let mut closure = vec![0; env.paths.len()];
    for (own, &id) in order.iter().enumerate() {
       let mut set = vec![0_u64; words];
       set[own / 64] |= 1 << (own % 64);
@@ -72,20 +68,20 @@ fn closure_sizes(env: &StoreEnv<()>, order: &[NodeId]) -> Vec<u64> {
       }
 
       let mut total = 0;
-      for (index, &word) in set.iter().enumerate() {
+      for (&word, chunk) in set.iter().zip(size_by_rank.chunks(64)) {
          if word == 0 {
             continue;
          }
-         for bit in 0..64 {
-            if word & (1 << bit) != 0 {
-               total += size_by_rank[index * 64 + bit];
+         for (bit, &size) in chunk.iter().enumerate() {
+            if (word >> bit) & 1 != 0 {
+               total += size;
             }
          }
       }
-      sizes[id] = total;
+      closure[id] = total;
       sets[id] = set;
    }
-   sizes
+   closure
 }
 
 /// Cooper, Harvey and Kennedy, "A Simple, Fast Dominance Algorithm" (2001).
@@ -96,49 +92,35 @@ fn dominators(
    is_root: &[bool],
 ) -> Vec<Option<NodeId>> {
    let virtual_root = order.len();
-   let mut idom = vec![Option::<usize>::None; order.len() + 1];
-   idom[virtual_root] = Some(virtual_root);
+   let mut idom = vec![virtual_root; order.len() + 1];
 
-   let intersect = |doms: &[Option<usize>], mut a: usize, mut b: usize| {
+   let intersect = |doms: &[usize], mut a: usize, mut b: usize| {
       while a != b {
          while a < b {
-            a = doms[a].expect("processed nodes have a dominator");
+            a = doms[a];
          }
          while b < a {
-            b = doms[b].expect("processed nodes have a dominator");
+            b = doms[b];
          }
       }
       a
    };
 
-   // Store graphs are acyclic, so the first pass settles every node and the
-   // second only confirms it.
-   let mut changed = true;
-   while changed {
-      changed = false;
-      for own in (0..order.len()).rev() {
-         let id = order[own];
-         let preds = parents[id]
-            .iter()
-            .map(|&p| rank[p])
-            .chain(is_root[id].then_some(virtual_root));
-         let mut new = None;
-         for pred in preds {
-            if idom.get(pred).copied().flatten().is_none() {
-               continue;
-            }
-            new = Some(new.map_or(pred, |cur| intersect(&idom, pred, cur)));
-         }
-         if new != idom[own] {
-            idom[own] = new;
-            changed = true;
-         }
+   // Store graphs are DAGs, so one reverse-postorder pass finds every immediate
+   // dominator.
+   for (own, &id) in order.iter().enumerate().rev() {
+      let mut preds = parents[id]
+         .iter()
+         .map(|&p| rank[p])
+         .chain(is_root[id].then_some(virtual_root));
+      if let Some(first) = preds.next() {
+         idom[own] = preds.fold(first, |cur, pred| intersect(&idom, pred, cur));
       }
    }
 
    let mut out = vec![None; rank.len()];
-   for (own, &id) in order.iter().enumerate() {
-      out[id] = idom[own].filter(|&d| d != virtual_root).map(|d| order[d]);
+   for (&id, &dom) in order.iter().zip(&idom) {
+      out[id] = (dom != virtual_root).then(|| order[dom]);
    }
    out
 }
@@ -201,8 +183,8 @@ fn all_unique(names: &[&StoreName], n: usize) -> bool {
    true
 }
 
-pub fn calculate_path_stats(env: &StoreEnv<()>) -> StoreEnv<PathStats> {
-   let order = postorder(env);
+pub fn calculate_path_stats(env: StoreEnv<()>) -> StoreEnv<PathStats> {
+   let order = postorder(&env);
    let mut rank = vec![usize::MAX; env.paths.len()];
    for (own, &id) in order.iter().enumerate() {
       rank[id] = own;
@@ -212,10 +194,10 @@ pub fn calculate_path_stats(env: &StoreEnv<()>) -> StoreEnv<PathStats> {
       is_root[root] = true;
    }
 
-   let parents = immediate_parents_map(env);
-   let closure = closure_sizes(env, &order);
+   let parents = immediate_parents_map(&env);
+   let closure = closure_sizes(&env, &order);
    let idom = dominators(&order, &rank, &parents, &is_root);
-   let disamb = disambiguation_chars(env);
+   let disamb = disambiguation_chars(&env);
 
    let mut added = env.paths.iter().map(|sp| sp.size).collect::<Vec<u64>>();
    let mut dominated = vec![Vec::<NodeId>::new(); env.paths.len()];
@@ -226,16 +208,35 @@ pub fn calculate_path_stats(env: &StoreEnv<()>) -> StoreEnv<PathStats> {
       }
    }
 
-   bottom_up::<(), PathStats, _>(env, |id, _, _| {
-      PathStats {
-         total_size:           closure[id],
-         added_size:           added[id],
-         immediate_parents:    parents[id].iter().copied().collect(),
-         dominator:            idom[id],
-         dominated:            mem::take(&mut dominated[id]),
-         disambiguation_chars: disamb[id],
-      }
-   })
+   let stats = closure
+      .into_iter()
+      .zip(added)
+      .zip(parents)
+      .zip(idom)
+      .zip(dominated)
+      .zip(disamb)
+      .map(
+         |(((((total_size, added_size), parent_set), dominator), children), chars)| {
+            PathStats {
+               total_size,
+               added_size,
+               immediate_parents: parent_set.into_iter().collect(),
+               dominator,
+               dominated: children,
+               disambiguation_chars: chars,
+            }
+         },
+      );
+   StoreEnv {
+      store: env.store,
+      paths: env
+         .paths
+         .into_iter()
+         .zip(stats)
+         .map(|(sp, payload)| sp.with_payload(payload))
+         .collect(),
+      roots: env.roots,
+   }
 }
 
 /// Path from the top of the dominator tree down to `target`.
@@ -352,7 +353,8 @@ fn collect_paths<P>(
    let mut frames = vec![(start, 0)];
    let mut nodes_used = 1;
 
-   while let Some(&(cur, idx)) = frames.last() {
+   while let Some(frame) = frames.last_mut() {
+      let (cur, idx) = *frame;
       if cur == target {
          out.push(path.clone());
          path.pop();
@@ -372,7 +374,7 @@ fn collect_paths<P>(
 
       let child = refs[next_idx];
       // Bump the parent frame so we resume after this child on backtrack.
-      frames.last_mut().expect("frame just inspected").1 = next_idx + 1;
+      frame.1 = next_idx + 1;
 
       if nodes_used >= cap {
          break;
