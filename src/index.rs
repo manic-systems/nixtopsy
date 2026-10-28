@@ -12,6 +12,7 @@ pub struct InvertedIndex<A> {
 }
 
 impl<A: Clone> InvertedIndex<A> {
+   #[must_use]
    pub fn new() -> Self {
       Self {
          elems:    BTreeMap::new(),

@@ -3,6 +3,7 @@ use std::{
    fmt::Write as _,
 };
 
+#[must_use]
 pub fn render(edges: &BTreeSet<(String, String)>) -> String {
    let mut out = String::from("strict digraph {\n");
    for (from, to) in edges {

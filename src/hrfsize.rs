@@ -6,6 +6,7 @@ pub enum SizeUnits {
    Si,
 }
 
+#[must_use]
 pub fn pretty_size(bytes: u64, units: SizeUnits) -> String {
    let (base, suffixes) = match units {
       SizeUnits::Binary => (1024_u64, ["KiB", "MiB", "GiB", "TiB"]),
@@ -35,6 +36,7 @@ pub fn pretty_size(bytes: u64, units: SizeUnits) -> String {
    }
 }
 
+#[must_use]
 pub fn pretty_percent(part: u64, whole: u64) -> String {
    if whole == 0 {
       return "0%".to_string();

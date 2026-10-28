@@ -248,6 +248,7 @@ pub struct App {
 }
 
 impl App {
+   #[must_use]
    pub fn new(env: StoreEnv<PathStats>, units: SizeUnits, generations: &[Generation]) -> Self {
       let roots = env
          .roots
@@ -599,6 +600,7 @@ fn run_search(index: &InvertedIndex<NodeId>, needle: &str) -> Vec<NodeId> {
    index.search(needle).into_values().collect()
 }
 
+#[must_use]
 pub const fn help_text() -> &'static str {
    "hjkl/Arrow Keys : Navigate
 w               : Open why-depends modal
