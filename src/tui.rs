@@ -57,7 +57,10 @@ use ratatui::{
 };
 
 use crate::{
-   clipboard,
+   clipboard::{
+      self,
+      Copied,
+   },
    hrfsize::{
       SizeUnits,
       pretty_percent,
@@ -447,8 +450,8 @@ impl App {
    }
 
    fn yank_message(&self) -> Option<&str> {
-      let (t, path) = self.yanked.as_ref()?;
-      (t.elapsed() < YANK_FEEDBACK_DURATION).then_some(path.as_str())
+      let (t, message) = self.yanked.as_ref()?;
+      (t.elapsed() < YANK_FEEDBACK_DURATION).then_some(message.as_str())
    }
 
    fn yank_selected(&mut self) {
@@ -457,8 +460,12 @@ impl App {
       };
       let path = sp.name.to_path(&self.env.store);
       match clipboard::copy(&path) {
-         Ok(()) => {
-            self.yanked = Some((Instant::now(), path));
+         Ok(Copied::Confirmed) => {
+            self.yanked = Some((Instant::now(), format!("✓ Yanked: {path}")));
+         },
+         Ok(Copied::Unconfirmed) => {
+            let message = format!("Sent to the terminal clipboard over OSC 52: {path}");
+            self.yanked = Some((Instant::now(), message));
          },
          Err(errs) => {
             let mut body = String::from("Cannot copy to clipboard:\n");
@@ -1259,9 +1266,9 @@ fn draw_info(f: &mut Frame, area: Rect, app: &App) {
       Line::from(sigs_text),
       Line::from(parents_text),
    ];
-   if let Some(path) = app.yank_message() {
+   if let Some(message) = app.yank_message() {
       lines.push(Line::from(Span::styled(
-         format!("✓ Yanked: {path}"),
+         message.to_string(),
          Style::default()
             .fg(Color::Green)
             .add_modifier(Modifier::BOLD),
