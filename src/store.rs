@@ -9,7 +9,6 @@ use std::{
       BufReader,
       Read as _,
    },
-   marker::PhantomData,
    ops::{
       Index,
       IndexMut,
@@ -301,16 +300,6 @@ where
    }
 }
 
-pub fn get_store_dir(store_url: Option<&str>) -> Result<NixStore, StoreError> {
-   let mut cmd = Command::new("nix-instantiate");
-   cmd.args(["--eval", "--expr", "(builtins.storeDir)", "--json"]);
-   if let Some(url) = store_url {
-      cmd.args(["--option", "store", url]);
-   }
-   let dir = run_json("nix-instantiate", &mut cmd, PhantomData::<String>)?;
-   Ok(NixStore::from_path(&dir))
-}
-
 #[derive(Deserialize)]
 struct RawInfo {
    #[serde(rename = "narSize")]
@@ -330,13 +319,15 @@ struct Ingested {
 /// first sight.
 #[derive(Default)]
 struct Closure {
-   ids:     HashMap<String, NodeId>,
-   names:   Vec<String>,
-   entries: Vec<Option<Ingested>>,
+   /// Top-level `storeDir` from the output.
+   store_dir: String,
+   ids:       HashMap<String, NodeId>,
+   names:     Vec<String>,
+   entries:   Vec<Option<Ingested>>,
    /// Top-level entries in output order.
-   listed:  Vec<NodeId>,
+   listed:    Vec<NodeId>,
    /// Original [`StoreError`] preserved across serde's string error.
-   failure: Option<StoreError>,
+   failure:   Option<StoreError>,
 }
 
 impl Closure {
@@ -402,13 +393,27 @@ impl<'de> Visitor<'de> for ClosureSeed<'_> {
    where
       A: MapAccess<'de>,
    {
+      let mut info = false;
+      let mut store_dir = None;
       while let Some(key) = map.next_key::<String>()? {
-         if key == "info" {
-            map.next_value_seed(InfoSeed(&mut *self.0))?;
-         } else {
-            map.next_value::<IgnoredAny>()?;
+         match key.as_str() {
+            "info" => {
+               map.next_value_seed(InfoSeed(&mut *self.0))?;
+               info = true;
+            },
+            "storeDir" => store_dir = Some(map.next_value::<String>()?),
+            _ => {
+               map.next_value::<IgnoredAny>()?;
+            },
          }
       }
+      if !info {
+         return Err(A::Error::missing_field("info"));
+      }
+      let Some(dir) = store_dir else {
+         return Err(A::Error::missing_field("storeDir"));
+      };
+      self.0.store_dir = dir;
       Ok(())
    }
 }
@@ -498,17 +503,6 @@ pub fn build_env(
    opts: &StoreEnvOptions,
    installables: &[String],
 ) -> Result<StoreEnv<()>, StoreError> {
-   let store = if opts.store_url.is_some() {
-      // User explicitly chose a store, so ask nix-instantiate for its `storeDir`.
-      get_store_dir(opts.store_url)?
-   } else if let Some(dir) = std::env::var_os("NIX_STORE_DIR") {
-      // In a non-default daemon configuration, we trust the env var without spawning
-      // nix-instantiate.
-      NixStore::from_path(&dir.to_string_lossy())
-   } else {
-      NixStore::Default
-   };
-
    let listed = path_info(
       &PathInfoOpts {
          recursive:  false,
@@ -519,6 +513,7 @@ pub fn build_env(
       },
       installables,
    )?;
+   let store = NixStore::from_path(&listed.store_dir);
    let root_names = listed
       .listed
       .iter()
