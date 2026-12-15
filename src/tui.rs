@@ -516,7 +516,10 @@ impl App {
    }
 
    fn cycle_sort(&mut self) {
-      self.sort_order = self.sort_order.next();
+      self.sort_order = match (self.view, self.sort_order.next()) {
+         (View::Retained, SortOrder::ClosureSize) => SortOrder::RetainedSize,
+         (_, next) => next,
+      };
       self.sort_changed_at = Some(Instant::now());
       let so = self.sort_order;
       sort_pane_in_place(&self.env, &mut self.curr, so);
