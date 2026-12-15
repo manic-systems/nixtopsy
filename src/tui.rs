@@ -104,6 +104,8 @@ const HIGHLIGHT_DURATION: Duration = Duration::from_millis(500);
 const YANK_FEEDBACK_DURATION: Duration = Duration::from_millis(1500);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MODAL_PAGE_SIZE: usize = 10;
+/// Minimum label width before dropping the secondary size.
+const MIN_LABEL: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortOrder {
@@ -1262,6 +1264,7 @@ fn draw(f: &mut Frame, app: &mut App) {
          labels:     &app.labels,
          units:      app.units,
          view:       app.view,
+         sort_order: app.sort_order,
          total_size: app.total_size,
       };
       draw_modal(f, area, ctx, modal);
@@ -1305,6 +1308,7 @@ fn draw_panes(f: &mut Frame, area: Rect, app: &mut App) {
       labels:     &app.labels,
       units:      app.units,
       view:       app.view,
+      sort_order: app.sort_order,
       total_size: app.total_size,
    };
    render_pane(
@@ -1345,13 +1349,14 @@ fn render_vbar(f: &mut Frame, area: Rect) {
    f.render_widget(Paragraph::new(lines), area);
 }
 
-/// The bits the per-row renderer needs that don't change between panes.
+/// Shared context for rendering list rows.
 #[derive(Clone, Copy)]
 struct RenderCtx<'a> {
    env:        &'a StoreEnv<PathStats>,
    labels:     &'a HashMap<NodeId, String>,
    units:      SizeUnits,
    view:       View,
+   sort_order: SortOrder,
    total_size: u64,
 }
 
@@ -1477,16 +1482,39 @@ fn build_row(
       size_spans.push(Span::styled(")", row_color));
    }
 
-   let size_visible_width = size_spans
-      .iter()
-      .map(|s| s.content.chars().count())
-      .sum::<usize>();
+   let full_label_len = full_label.chars().count();
    let prefix_width = sig_prefix.chars().count();
-   let room = usize::from(width).saturating_sub(prefix_width + size_visible_width + 2);
-   let label = if full_label.chars().count() > room && room > 1 {
-      let mut cut = full_label.chars().take(room - 1).collect::<String>();
-      cut.push('…');
-      cut
+   let room_beside = |spans: &[Span<'_>]| {
+      let size_width = spans
+         .iter()
+         .map(|s| s.content.chars().count())
+         .sum::<usize>();
+      (
+         size_width,
+         usize::from(width).saturating_sub(prefix_width + size_width + 2),
+      )
+   };
+
+   let (_, wide_room) = room_beside(&size_spans);
+   if wide_room < full_label_len.min(MIN_LABEL) {
+      if ctx.view == View::References && !is_leaf && ctx.sort_order == SortOrder::RetainedSize {
+         size_spans.splice(..2, [Span::styled("(", row_color)]);
+      } else {
+         size_spans.truncate(1);
+      }
+   }
+
+   let (size_visible_width, room) = room_beside(&size_spans);
+   let label = if full_label_len > room {
+      match room {
+         0 => String::new(),
+         1 => "…".to_string(),
+         _ => {
+            let mut cut = full_label.chars().take(room - 1).collect::<String>();
+            cut.push('…');
+            cut
+         },
+      }
    } else {
       full_label
    };
