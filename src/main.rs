@@ -118,20 +118,54 @@ fn is_valid_root(path: &PathBuf) -> bool {
    fs::metadata(path).is_ok_and(|m| m.is_dir())
 }
 
+/// Parse generation number `N` from `<base>-<N>-link`.
+fn generation_number(file: &str, base: &str) -> Option<u64> {
+   let digits = file
+      .strip_prefix(base)?
+      .strip_prefix('-')?
+      .strip_suffix("-link")?;
+   digits.parse::<u64>().ok()
+}
+
 /// List `<name>-<N>-link` generations beside `profile`, oldest first.
 fn profile_generations(profile: &Path) -> Result<Vec<Generation>> {
-   let Some(base) = profile.file_name().and_then(|n| n.to_str()) else {
-      bail!("{} is not a profile path", profile.display());
+   const MAX_HOPS: usize = 16;
+
+   let mut walked = profile.to_path_buf();
+   let mut hops = 0;
+   let (dir, base, current) = loop {
+      let Some(name) = walked
+         .file_name()
+         .and_then(|n| n.to_str())
+         .map(str::to_string)
+      else {
+         bail!("{} is not a profile path", walked.display());
+      };
+      let parent = walked
+         .parent()
+         .filter(|p| !p.as_os_str().is_empty())
+         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+      let target = fs::read_link(parent.join(&name))
+         .with_context(|| format!("reading profile {}", walked.display()))?;
+
+      let is_generation = target
+         .file_name()
+         .and_then(|n| n.to_str())
+         .and_then(|file| generation_number(file, &name))
+         .is_some();
+      let next = parent.join(&target);
+      hops += 1;
+      if is_generation
+         || hops >= MAX_HOPS
+         || !fs::symlink_metadata(&next).is_ok_and(|meta| meta.file_type().is_symlink())
+      {
+         break (parent, name, target);
+      }
+      walked = next;
    };
-   let dir = profile
-      .parent()
-      .filter(|p| !p.as_os_str().is_empty())
-      .unwrap_or_else(|| Path::new("."));
-   let current =
-      fs::read_link(profile).with_context(|| format!("reading profile {}", profile.display()))?;
 
    let mut generations = Vec::new();
-   let entries = fs::read_dir(dir).with_context(|| format!("listing {}", dir.display()))?;
+   let entries = fs::read_dir(&dir).with_context(|| format!("listing {}", dir.display()))?;
    for entry in entries {
       let link = entry
          .with_context(|| format!("listing {}", dir.display()))?
@@ -139,11 +173,7 @@ fn profile_generations(profile: &Path) -> Result<Vec<Generation>> {
       let Some(file) = link.file_name().and_then(|n| n.to_str()) else {
          continue;
       };
-      let Some(number) = file
-         .strip_prefix(base)
-         .and_then(|rest| rest.strip_prefix('-')?.strip_suffix("-link"))
-         .and_then(|n| n.parse::<u64>().ok())
-      else {
+      let Some(number) = generation_number(file, &base) else {
          continue;
       };
 
