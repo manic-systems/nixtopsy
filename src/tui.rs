@@ -337,7 +337,8 @@ impl App {
                id,
                generations
                   .iter()
-                  .find(|generation| generation.path == path),
+                  .filter(|generation| generation.path == path)
+                  .max_by_key(|generation| (generation.current, generation.number)),
             )
          })
          .collect::<Vec<_>>();
@@ -350,7 +351,10 @@ impl App {
          })
          .collect();
 
-      let cleanup = generations.iter().find(|g| g.current).map(|current| {
+      let current_root = roots
+         .iter()
+         .find_map(|&(_, found)| found.filter(|g| g.current));
+      let cleanup = current_root.map(|current| {
          let mut old_roots = Vec::new();
          let mut kept_roots = Vec::new();
          for &(id, found) in &roots {
