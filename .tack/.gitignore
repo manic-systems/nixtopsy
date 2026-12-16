@@ -1,0 +1,7 @@
+/*
+!/.gitignore
+!/default.nix
+!/pins.toml
+!/pins.lock.json
+!/patches/
+!/diffs/
