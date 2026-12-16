@@ -1,11 +1,11 @@
 [package]
 name         = "nixtopsy"
-version      = "0.1.1"
+version      = "0.2.0"
 edition      = "2024"
 rust-version = "1.88.0"
 description  = "Interactively dissect your Nix closures"
 readme       = "README.md"
-repository   = "https://github.com/amaanq/nixtopsy"
+repository   = "https://github.com/manic-systems/nixtopsy"
 license      = "MIT"
 keywords     = [ "dependencies", "graph", "nix", "store", "tui" ]
 categories   = [ "command-line-utilities" ]
