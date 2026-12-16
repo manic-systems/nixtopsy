@@ -197,7 +197,7 @@ fn all_unique(names: &[&StoreName], n: usize) -> bool {
    true
 }
 
-#[must_use]
+#[must_use = "returns the store environment with computed stats"]
 pub fn calculate_path_stats(env: StoreEnv<()>) -> StoreEnv<PathStats> {
    let order = postorder(&env);
    let mut rank = vec![usize::MAX; env.paths.len()];
@@ -255,7 +255,7 @@ pub fn calculate_path_stats(env: StoreEnv<()>) -> StoreEnv<PathStats> {
 }
 
 /// Path from the top of the dominator tree down to `target`.
-#[must_use]
+#[must_use = "returns the dominator path to target"]
 pub fn dominator_chain(env: &StoreEnv<PathStats>, target: NodeId) -> Vec<NodeId> {
    let mut chain = vec![target];
    let mut cur = target;
@@ -268,7 +268,7 @@ pub fn dominator_chain(env: &StoreEnv<PathStats>, target: NodeId) -> Vec<NodeId>
 }
 
 /// Returns the shortest path from some root to `target`, in root-first order.
-#[must_use]
+#[must_use = "returns the shortest dependency path to target"]
 pub fn shortest_path_to(env: &StoreEnv<PathStats>, target: NodeId) -> Vec<NodeId> {
    let mut best = Option::<Vec<NodeId>>::None;
    for &root in &env.roots {
@@ -314,7 +314,7 @@ fn bfs_path<P>(env: &StoreEnv<P>, root: NodeId, target: NodeId) -> Option<Vec<No
 /// All paths from each root down to `target`. Returns a flat list of paths,
 /// with an overall cap of 1,000,000 nodes per root subtree and at most 10,000
 /// root subtrees combined.
-#[must_use]
+#[must_use = "returns dependency paths to target"]
 pub fn why_depends(env: &StoreEnv<PathStats>, target: NodeId) -> Vec<Vec<NodeId>> {
    // First, compute the set of nodes that can transitively reach `target`.
    // We walk backwards via `immediate_parents`. Without this prefilter, the
@@ -404,7 +404,7 @@ fn collect_paths<P>(
 }
 
 /// Build a one-line summary of immediate parents for the given node.
-#[must_use]
+#[must_use = "returns the formatted parent summary"]
 pub fn fmt_immediate_parents(env: &StoreEnv<PathStats>, id: NodeId) -> String {
    let parents = &env.get(id).payload.immediate_parents;
    if parents.is_empty() {

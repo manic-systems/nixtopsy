@@ -315,7 +315,7 @@ pub struct App {
 }
 
 impl App {
-   #[must_use]
+   #[must_use = "creates the TUI application state"]
    pub fn new(
       env: StoreEnv<PathStats>,
       units: SizeUnits,
@@ -636,6 +636,10 @@ impl App {
    }
 
    /// Poll background GC root scans, returning `true` if the modal changed.
+   #[expect(
+      clippy::rest_pattern_accessible_field,
+      reason = "conflicts with unneeded_field_pattern"
+   )]
    fn poll_roots(&mut self) -> bool {
       let Some(sources) = &mut self.roots else {
          return false;
@@ -867,7 +871,7 @@ fn run_search(index: &InvertedIndex<NodeId>, needle: &str) -> Vec<NodeId> {
    index.search(needle).into_values().collect()
 }
 
-#[must_use]
+#[must_use = "returns the keybindings help text"]
 pub const fn help_text() -> &'static str {
    "hjkl/Arrow Keys : Navigate
 w               : Open why-depends modal
@@ -1620,6 +1624,10 @@ fn draw_info(f: &mut Frame, area: Rect, app: &App) {
    f.render_widget(p, area);
 }
 
+#[expect(
+   clippy::rest_pattern_accessible_field,
+   reason = "conflicts with unneeded_field_pattern"
+)]
 fn draw_modal(f: &mut Frame, screen: Rect, ctx: RenderCtx<'_>, modal: &mut Modal) {
    let area = centered_rect(90, 60, screen);
    f.render_widget(Clear, area);

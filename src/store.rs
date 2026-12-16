@@ -74,7 +74,7 @@ pub enum NixStore {
 }
 
 impl NixStore {
-   #[must_use]
+   #[must_use = "returns the normalized NixStore"]
    pub fn from_path(p: &str) -> Self {
       let mut path = p.to_string();
       if !path.ends_with('/') {
@@ -87,7 +87,7 @@ impl NixStore {
       }
    }
 
-   #[must_use]
+   #[must_use = "returns the store directory prefix"]
    pub const fn as_str(&self) -> &str {
       match self {
          Self::Default => "/nix/store/",
@@ -102,7 +102,7 @@ pub struct StoreName {
 }
 
 impl StoreName {
-   #[must_use]
+   #[must_use = "returns the parsed StoreName if path is in store"]
    pub fn from_path(store: &NixStore, path: &str) -> Option<Self> {
       let prefix = store.as_str();
       if !path.starts_with(prefix) {
@@ -115,7 +115,7 @@ impl StoreName {
       })
    }
 
-   #[must_use]
+   #[must_use = "returns the full store path string"]
    pub fn to_path(&self, store: &NixStore) -> String {
       let mut s = store.as_str().to_string();
       s.push_str(&self.name);
@@ -123,20 +123,20 @@ impl StoreName {
    }
 
    /// Returns (hash-with-trailing-dash, rest).
-   #[must_use]
+   #[must_use = "returns the hash prefix and short name"]
    pub fn split_short(&self) -> (&str, &str) {
       self.name.find('-').map_or((self.name.as_str(), ""), |idx| {
          (&self.name[..=idx], &self.name[idx + 1..])
       })
    }
 
-   #[must_use]
+   #[must_use = "returns the short package name"]
    pub fn short(&self) -> &str {
       let (_, s) = self.split_short();
       if s.is_empty() { self.name.as_str() } else { s }
    }
 
-   #[must_use]
+   #[must_use = "returns the disambiguated short name"]
    pub fn short_with_disambiguation(&self, n: usize) -> String {
       if n == 0 {
          return self.short().to_string();
@@ -240,7 +240,8 @@ where
       .spawn()
       .map_err(|cause| StoreError::Spawn { command, cause })?;
 
-   // Drain stderr on a separate thread so a full pipe cannot deadlock the child.
+   // Drain stderr on a separate thread so a full pipe cannot deadlock the
+   // child.
    let stderr = child.stderr.take().map(|mut pipe| {
       thread::spawn(move || {
          let mut text = String::new();
@@ -278,7 +279,10 @@ where
          }
          Ok(value)
       },
-      Err(StoreError::Parse { cause, .. }) if cause.is_eof() => {
+      Err(StoreError::Parse {
+         command: parsed_cmd,
+         cause,
+      }) if cause.is_eof() => {
          drop(reader);
          let status = child.wait().map_err(|waiting| {
             StoreError::Spawn {
@@ -289,7 +293,10 @@ where
          if !status.success() {
             return Err(failed(status));
          }
-         Err(StoreError::Parse { command, cause })
+         Err(StoreError::Parse {
+            command: parsed_cmd,
+            cause,
+         })
       },
       Err(err) => {
          drop(reader);
@@ -584,7 +591,7 @@ impl<P> StorePath<P> {
 }
 
 impl<P> StoreEnv<P> {
-   #[must_use]
+   #[must_use = "returns the StorePath for id"]
    pub fn get(&self, id: NodeId) -> &StorePath<P> {
       &self.paths[id]
    }
@@ -598,7 +605,7 @@ impl<P> StoreEnv<P> {
    }
 
    /// Reachability bitmap from `starts`, indexed by [`NodeId`].
-   #[must_use]
+   #[must_use = "returns the reachability bitmap"]
    pub fn reachable(&self, starts: &[NodeId]) -> Vec<bool> {
       let mut seen = vec![false; self.paths.len()];
       let mut stack = starts.to_vec();
@@ -611,7 +618,7 @@ impl<P> StoreEnv<P> {
       seen
    }
 
-   #[must_use]
+   #[must_use = "returns the root StorePaths"]
    pub fn get_roots(&self) -> Vec<&StorePath<P>> {
       self.roots.iter().map(|&id| self.get(id)).collect()
    }
@@ -619,7 +626,7 @@ impl<P> StoreEnv<P> {
 
 /// Render the dependency graph as a DOT string. Edges are deduplicated by short
 /// name.
-#[must_use]
+#[must_use = "returns the rendered DOT graph"]
 pub fn to_dot<P>(env: &StoreEnv<P>) -> String {
    let mut edges = BTreeSet::<(String, String)>::new();
    for sp in &env.paths {

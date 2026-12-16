@@ -85,8 +85,8 @@ pub enum Copied {
 
 /// Copy `text` using tmux, a local clipboard tool, or OSC 52.
 pub fn copy(text: &str) -> Result<Copied, CopyError> {
-   // Prefer tmux so it forwards to the outer terminal, and skip local tools over
-   // SSH.
+   // Prefer tmux so it forwards to the outer terminal, and skip local tools
+   // over SSH.
    let in_tmux = env::var_os("TMUX").is_some();
    let over_ssh = env::var_os("SSH_TTY").is_some() || env::var_os("SSH_CONNECTION").is_some();
    let tools = in_tmux

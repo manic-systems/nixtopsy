@@ -3,7 +3,7 @@ use std::{
    fmt::Write as _,
 };
 
-#[must_use]
+#[must_use = "returns the rendered DOT graph"]
 pub fn render(edges: &BTreeSet<(String, String)>) -> String {
    let mut out = String::from("strict digraph {\n");
    for (from, to) in edges {

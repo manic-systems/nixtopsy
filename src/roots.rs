@@ -57,7 +57,7 @@ pub struct Scan {
 }
 
 /// Scan gcroots, profiles, and `/proc` directly without the daemon.
-#[must_use]
+#[must_use = "returns the discovered GC roots"]
 pub fn scan(store: &NixStore) -> Scan {
    let mut found = Scan::default();
    let state_dir =
