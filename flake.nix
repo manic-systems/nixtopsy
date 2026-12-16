@@ -73,10 +73,12 @@
           nixtopsy = self.packages.${system}.nixtopsy;
           rustTools =
             if hasFenix system then
-              with fenix.packages.${system}.latest;
               [
-                cargo
-                rustfmt
+                (fenix.packages.${system}.latest.withComponents [
+                  "cargo"
+                  "rustc"
+                  "rustfmt"
+                ])
               ]
             else
               [
