@@ -10,10 +10,7 @@ Add this flake as an input to your system config:
 
 ```nix
 {
-  inputs.nixtopsy = {
-    url = "github:amaanq/nixtopsy";
-    inputs.nixpkgs.follows = "nixpkgs";
-  };
+  inputs.nixtopsy.url = "github:manic-systems/nixtopsy";
 
   outputs = { self, nixpkgs, nixtopsy, ... }: {
     nixosConfigurations.${host} = nixpkgs.lib.nixosSystem {
