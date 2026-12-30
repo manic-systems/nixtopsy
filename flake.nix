@@ -88,14 +88,6 @@
           clippy = if hasFenix system then fenix.packages.${system}.latest.clippy else pkgs.clippy;
         in
         {
-          default = pkgs.linkFarmFromDrvs "nixtopsy-checks" [
-            nixtopsy
-            self.checks.${system}.fmt
-            self.checks.${system}.clippy
-          ];
-
-          inherit nixtopsy;
-
           fmt =
             pkgs.runCommand "nixtopsy-fmt-check"
               {
@@ -103,7 +95,7 @@
                   pkgs.nixfmt
                   pkgs.tombi
                 ];
-                src = ./.;
+                src = self;
               }
               ''
                 cp -r $src ./tree
